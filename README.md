@@ -202,7 +202,7 @@ Higgs、YuE2 和 MOSS 的启停脚本不操作总代理。H2O shim 由 `composes
 
 升级须显式修改 `pyproject.toml` 的版本/来源 commit，再执行 `uv lock --python 3.12 --managed-python` 并验证新组合；仅刷新锁文件不代表已部署。启动只执行锁文件一致性检查和 `uv sync --locked`，不改锁、不跟随 main 升级，也不使用根目录 `.venv` 作为模型后端。不要用普通 `uv sync` 代替部署入口，它不会执行安全停机、MPS 构建验收或发布 `current`。
 
-1. 获取共享准备锁，联网查询官方 vLLM / Metal 最新稳定标签与 Omni main commit，保留兼容版本门禁。当前核心为 vLLM/Metal `0.32.0`、Omni/Omni Metal `0.32.0.dev0`；新核心超出配置的版本组合直接失败，不删除旧环境或混装。Omni main 前移只报告，不替换配置中固定的 commit；停止服务前检查 uv 托管 Python 和锁文件一致性。
+1. 获取共享准备锁，联网查询官方 vLLM / Metal 最新稳定标签与 Omni main commit，仅报告上游发布信息；网络失败或返回无效仍拒绝准备。实际安装由 `pyproject.toml` 的版本和固定源码 commit、`uv.lock` 决定，不因官方发布新版拒绝项目锁定版本，也不自动升级。当前核心为 vLLM/Metal `0.32.0`、Omni/Omni Metal `0.32.0.dev0`；构建版本覆盖必须与依赖声明一致。固定来源兼容门禁、安装后版本/来源及 MPS 验收仍必须通过；停止服务前检查 uv 托管 Python 和锁文件一致性。远端最新标签和 main 前移不参与环境指纹。
 2. 原子 drain 并停止生命周期管理器；有在途、加载或未确认完成的请求时拒绝。随后按逆序执行全部模型停止入口，包括 H2O shim；任一步失败不删除环境。
 3. 核对 launchctl 任务退出、无残留进程引用环境后，仅删除 `~/.local/share/local-model-backend/runtime/<16位指纹>/`、`overlays/<模型>/<16位指纹>/` 和 `current` 链接。拒绝符号链接环境及异常所有权；其他资产、权重、下载缓存和日志保留。
 4. 设置 `UV_PROJECT_ENVIRONMENT` 指向当前指纹的空目录，以 `uv sync --locked --no-dev --no-editable` 安装根扩展包与完整锁定依赖；强制 uv 托管解释器，核对新环境的基础解释器与预检选择一致。源码包由 uv 隔离构建非 editable wheel，不修改本地源仓库、Homebrew 或系统 Python。

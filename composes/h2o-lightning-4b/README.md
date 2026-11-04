@@ -65,6 +65,8 @@ python3 composes/h2o-lightning-4b/prepare.py --check-model
 
 vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `5df63a7203cdb9328d824a27b682e77c7b9928be` 与 `vllm-project/vllm-metal` 的 `6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d`（v0.32.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
 
+启动使用项目锁定版本，不要求与官方最新发布相同。官方联网预检仍保留，最新标签和 main commit 仅作提示；网络或返回格式异常仍失败。`pyproject.toml` 的构建版本覆盖须与依赖声明一致，`uv.lock` 锁定解析结果；固定来源兼容、安装版本、MPS 和 `pip check` 门禁不变。不需要另加跳过校验参数，仍使用 `./start.sh h2o`。
+
 - **同一 vLLM Metal 引擎支持 two-way、one-way 与 BOX 三条路径。** shim 默认 `bidirectional`；请求 `attention_mode=bidirectional` / `two-way` 使用全注意力层双向读出，`causal` / `one-way` 使用单向读出，GDN 始终因果。BOX 是 `type=box` 的图像定位题，不是第三种 attention；它使用同一引擎的因果多 token 生成，再由官方 shim 解析坐标、校准置信度和读取目标存在概率。
 - `../../extensions/vllm_metal/patches/h2o-lightning-4b-bidirectional.patch` 基于官方 `vllm-metal v0.32.0` commit `6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d`，不引入社区 MLX facade、其他 server 或 CUDA/Triton fork。
 - 为保证双向语义，显式启用 `--additional-config '{\"bidirectional_attention\":true}'`，整个引擎关闭 prefix caching 与 chunked prefill，使用 `mamba-cache-mode=none`，40960 上下文与同等整段 batch token 预算。**取舍是 one-way 也不复用前缀缓存**；不声称实现官方 CUDA fork 的请求级缓存优化。双向仅允许单 token 读出，不用于自回归生成；量化 KV、speculative、PP/TP/DP、KV transfer 等未支持组合明确拒绝，不静默回退。

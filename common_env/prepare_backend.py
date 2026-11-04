@@ -65,16 +65,10 @@ def stable_version(refs):
 
 
 def official_versions():
-    expected = expected_versions()
     latest = {
         name: stable_version(remote_refs(repo, "refs/tags/*"))
         for name, repo in (("vllm", "vllm-project/vllm"), ("vllm-metal", "vllm-project/vllm-metal"))
     }
-    if any(latest[name] != expected[name].split("+", 1)[0] for name in latest):
-        raise ValueError(
-            f"官方最新核心为 {latest}，当前后端只验证了 {expected}；"
-            "必须先更新并验证兼容组合，不能混装或静默启动旧版本"
-        )
     refs = remote_refs("vllm-project/vllm-omni", "refs/heads/main").splitlines()
     if len(refs) != 1 or not re.fullmatch(r"[0-9a-f]{40}\trefs/heads/main", refs[0]):
         raise ValueError("无法确定官方 Omni 最新 main commit")
@@ -97,7 +91,8 @@ def prepare_python():
 
 
 def fingerprint(latest):
-    identity = {key: value for key, value in latest.items() if key != "omni_latest_commit"}
+    # Remote release discovery is informational, not part of the installed cohort.
+    identity = {"omni_commit": latest["omni_commit"]}
     digest = hashlib.sha256(json.dumps(dict(identity, expected=expected_versions()), sort_keys=True).encode())
     digest.update(Path(__file__).read_bytes())
     for name in (
@@ -205,8 +200,10 @@ def prepare():
         latest = official_versions()
         runpy.run_path(str(SCRIPTS / "prepare_optimizations.py"))["verify_compatible_sources"]()
         print(
-            f"官方版本预检：vLLM/Metal {latest['vllm']}，Omni main {latest['omni_latest_commit']}；"
-            f"使用锁定 Omni {latest['omni_commit']}，不随 main 自动升级；"
+            f"官方版本预检：最新 vLLM {latest['vllm']} / Metal {latest['vllm-metal']}，"
+            f"Omni main {latest['omni_latest_commit']}；"
+            f"使用项目锁定版本 {expected_versions()}，Omni commit {latest['omni_commit']}；"
+            "上游发布信息仅供提示，不自动升级或阻止锁定版本启动；"
             "Omni/Omni Metal 使用配套开发版，不冒充稳定发布",
             file=sys.stderr,
         )
