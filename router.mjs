@@ -5,7 +5,7 @@ const targets = {
     'higgs-audio-v3-tts-4b': {location: '@higgs', limit: 16 * 1024},
     'yue2-3b': {location: '@yue2', limit: 128 * 1024},
     'moss-transcribe-diarize': {location: '@moss', limit: 25 * 1024 * 1024},
-    'paddleocr-vl': {location: '@paddleocr', limit: 25 * 1024 * 1024},
+    'paddleocr-vl-1.8': {location: '@paddleocr', limit: 25 * 1024 * 1024},
     'qwen-image-2.1-turbo': {location: '@qwenimage', limit: 64 * 1024},
     'seedvr2': {location: '@seedvr2', limit: 25 * 1024 * 1024},
     'wevisone-vl-4b': {location: '@wevisone', limit: 25 * 1024 * 1024},

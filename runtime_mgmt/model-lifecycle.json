@@ -38,12 +38,12 @@
       "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/moss-transcribe-diarize/com.local.moss-transcribe-diarize-metal.plist", "8097"],
       "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/moss-transcribe-diarize/com.local.moss-transcribe-diarize-metal.plist", "8097"]
     },
-    "paddleocr-vl": {
+    "paddleocr-vl-1.8": {
       "mode": "dynamic",
       "idle_timeout": 300,
       "upstream": "http://127.0.0.1:8098",
       "ready_path": "/v1/models",
-      "ready_model": "paddleocr-vl",
+      "ready_model": "paddleocr-vl-1.8",
       "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/paddleocr-vl/com.local.paddleocr-vl-metal.plist", "8098"],
       "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/paddleocr-vl/com.local.paddleocr-vl-metal.plist", "8098"]
     },

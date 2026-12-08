@@ -25,7 +25,7 @@ TARGETS = {
     "higgs": "higgs-audio-v3-tts-4b",
     "yue2": "yue2-3b",
     "moss": "moss-transcribe-diarize",
-    "paddleocr": "paddleocr-vl",
+    "paddleocr": "paddleocr-vl-1.8",
     "qwenimage": "qwen-image-2.1-turbo",
     "seedvr2": "seedvr2",
     "wevisone": "wevisone-vl-4b",

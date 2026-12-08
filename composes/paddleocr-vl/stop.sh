@@ -14,4 +14,4 @@ if launchctl print "$SERVICE" >/dev/null 2>&1; then
     sleep 1
   done
 fi
-echo "PaddleOCR-VL 模型已停止（不影响总代理或其他模型）。"
+echo "PaddleOCR-VL-1.8 模型已停止（不影响总代理或其他模型）。"

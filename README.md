@@ -13,7 +13,7 @@
 | `higgs-audio-v3-tts-4b` | Higgs Omni，`8095` |
 | `yue2-3b` | YuE2 Omni，`8096` |
 | `moss-transcribe-diarize` | MOSS vLLM，`8097` |
-| `paddleocr-vl` | PaddleOCR-VL vLLM + Metal，`8098` |
+| `paddleocr-vl-1.8` | PaddleOCR-VL-1.8 vLLM + Metal，`8098` |
 | `qwen-image-2.1-turbo` | Qwen-Image vLLM-Omni + Omni Metal，`8099` |
 | `seedvr2` | SeedVR2 7B FP16，Omni + Omni Metal，`8100` |
 | `wevisone-vl-4b` | WeVisOne-VL-4B vLLM + Metal，`8101`（7 个 `wevisone_task` 任务，含分割与抠图） |
@@ -104,7 +104,7 @@ H2O 不再保留模型私有的 ANE／动态量化适配器和离线准备器。
 | `higgs-audio-v3-tts-4b` | `dynamic` | 300 秒 |
 | `yue2-3b` | `dynamic` | 300 秒 |
 | `moss-transcribe-diarize` | `dynamic` | 300 秒 |
-| `paddleocr-vl` | `dynamic` | 300 秒 |
+| `paddleocr-vl-1.8` | `dynamic` | 300 秒 |
 | `qwen-image-2.1-turbo` | `dynamic` | 300 秒 |
 | `seedvr2` | `dynamic` | 300 秒 |
 | `wevisone-vl-4b` | `dynamic` | 300 秒 |
@@ -153,7 +153,7 @@ python3 -I runtime_mgmt/lifecycle_control.py status
 ./start.sh higgs    # 重建共享环境 + 总代理 + 准备动态 Higgs
 ./start.sh yue2     # 重建共享环境 + 总代理 + 准备动态 YuE2
 ./start.sh moss     # 重建共享环境 + 总代理 + 准备动态 MOSS
-./start.sh paddleocr # 重建共享环境 + 总代理 + 准备动态 PaddleOCR-VL
+./start.sh paddleocr # 重建共享环境 + 总代理 + 准备动态 PaddleOCR-VL-1.8
 ./start.sh qwenimage # 重建共享环境 + 总代理 + 准备动态 Qwen-Image
 ./start.sh seedvr2   # 重建共享环境并准备 SeedVR2；不加载权重
 ./start.sh wevisone  # 重建共享环境 + 总代理 + 准备动态 WeVisOne-VL-4B
@@ -169,7 +169,7 @@ python3 -I runtime_mgmt/lifecycle_control.py status
 ./stop.sh higgs    # 只停止 Higgs
 ./stop.sh yue2     # 只停止 YuE2
 ./stop.sh moss     # 只停止 MOSS
-./stop.sh paddleocr # 只停止 PaddleOCR-VL
+./stop.sh paddleocr # 只停止 PaddleOCR-VL-1.8
 ./stop.sh qwenimage # 只停止 Qwen-Image-2.1-Turbo
 ./stop.sh seedvr2   # 只停止 SeedVR2
 ./stop.sh wevisone  # 只停止 WeVisOne-VL-4B
@@ -505,11 +505,11 @@ curl --fail-with-body --show-error --connect-timeout 5 --max-time 1800 \
 
 返回 JSON 包含 `text`、音频 `duration` 和带 `start` / `end` / `speaker` 的 `segments`。单说话人音频不能证明多人分离准确率。整个 multipart 请求不超过 25 MiB；不要手动设置 multipart `Content-Type`，boundary 由 curl 生成。
 
-### PaddleOCR-VL：单图文档识别
+### PaddleOCR-VL-1.8：单图文档识别
 
-使用 `paddleocr-vl` 识别[官方示例图](https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/paddleocr_vl_demo.png)。`image_url.url` 是图片地址，`OCR:` 是官方识别任务提示；本机模型服务需要能访问该可信图片 URL。
+使用 `paddleocr-vl-1.8` 识别[官方示例图](https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/paddleocr_vl_demo.png)。`image_url.url` 是图片地址，`OCR:` 是官方识别任务提示；本机模型服务需要能访问该可信图片 URL。
 
-初次接入先确认可以中断请求，再运行 `./start.sh gateway` 更新代理，随后 `./start.sh paddleocr`。主权重约 1.92 GB；共享后端升级可能停止其他模型，先确认下载与内存预算。架构兼容性、远程代码信任和本地图片用法见 [部署说明](composes/paddleocr-vl/README.md)。
+初次接入或改名后先确认可以中断请求，再运行 `./start.sh gateway` 更新代理，随后 `./start.sh paddleocr`（旧名称 `paddleocr-vl` 会返回 404）。主权重约 1.92 GB；共享后端升级可能停止其他模型，先确认下载与内存预算。架构兼容性、远程代码信任和本地图片用法见 [部署说明](composes/paddleocr-vl/README.md)。
 
 ```bash
 set -o pipefail
@@ -518,13 +518,13 @@ curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
 
 curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
   --get 'http://127.0.0.1/v1/models' \
-  --data-urlencode 'model=paddleocr-vl'
+  --data-urlencode 'model=paddleocr-vl-1.8'
 
 curl --fail-with-body --show-error --connect-timeout 5 --max-time 1800 \
   'http://127.0.0.1/v1/chat/completions' \
   --header 'Content-Type: application/json' \
   --data-binary '{
-    "model": "paddleocr-vl",
+    "model": "paddleocr-vl-1.8",
     "messages": [
       {
         "role": "user",

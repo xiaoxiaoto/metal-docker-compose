@@ -20,7 +20,7 @@ DOMAIN="gui/$(id -u)"
 SERVICE="$DOMAIN/com.local.paddleocr-vl-metal"
 PLIST="$HOME/Library/Application Support/paddleocr-vl/com.local.paddleocr-vl-metal.plist"
 if launchctl print "$SERVICE" >/dev/null 2>&1; then
-  echo "PaddleOCR-VL 任务已注册；不重载或停止现有任务，请先检查日志，必要时 ./stop.sh。" >&2
+  echo "PaddleOCR-VL-1.8 任务已注册；不重载或停止现有任务，请先检查日志，必要时 ./stop.sh。" >&2
   exit 1
 fi
 if lsof -nP -iTCP:8098 -sTCP:LISTEN >/dev/null 2>&1; then
@@ -99,12 +99,12 @@ finally:
 PY
 plutil -lint "$PLIST" >/dev/null
 if [ "$prepare_only" = true ]; then
-  echo "PaddleOCR-VL 准备完成，plist 已校验：${PLIST}；未加载模型。"
+  echo "PaddleOCR-VL-1.8 准备完成，plist 已校验：${PLIST}；未加载模型。"
   exit 0
 fi
 launchctl bootstrap "$DOMAIN" "$PLIST"
 started=true
-echo "等待 vLLM + vLLM Metal PaddleOCR-VL 加载（最多 10 分钟）……"
+echo "等待 vLLM + vLLM Metal PaddleOCR-VL-1.8 加载（最多 10 分钟）……"
 deadline=$((SECONDS + 600))
 until curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:8098/health >/dev/null 2>&1; do
   if ! state="$(launchctl print "$SERVICE" 2>/dev/null)"; then

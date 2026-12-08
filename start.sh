@@ -68,7 +68,7 @@ start_model() {
       model=moss-transcribe-diarize; port=8097 ;;
     paddleocr)
       directory=paddleocr-vl; label=com.local.paddleocr-vl-metal
-      model=paddleocr-vl; port=8098 ;;
+      model=paddleocr-vl-1.8; port=8098 ;;
     qwenimage)
       directory=qwen-image-2.1-turbo; label=com.local.qwen-image-2.1-turbo-metal
       model=qwen-image-2.1-turbo; port=8099 ;;

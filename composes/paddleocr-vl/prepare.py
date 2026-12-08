@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""准备指定官方 PaddleOCR-VL 的 ModelScope 缓存；不加载模型或执行缓存代码。"""
+"""准备指定官方 PaddleOCR-VL-1.8 的 ModelScope 缓存；不加载模型或执行缓存代码。"""
 
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import struct
 import subprocess
 import sys
 
-REPOSITORY = "PaddlePaddle/PaddleOCR-VL"
+REPOSITORY = "PaddlePaddle/PaddleOCR-VL-1.8"
 MODEL_NAME = REPOSITORY.rsplit("/", 1)[-1].lower()
 
 
@@ -76,7 +76,7 @@ def validate_model(directory):
 
 
 def prepare(cache):
-    # 本部署固定官方原版，不把 1.5/1.6、量化版或其他仓库当成同一模型。
+    # 本部署固定官方 1.8，不把原版/1.5/1.6、量化版或其他仓库当成同一模型。
     directory = cache / REPOSITORY
     if not directory.resolve().is_relative_to(cache.resolve()):
         raise ValueError("缓存目标不能通过符号链接指向缓存目录外")
@@ -87,7 +87,7 @@ def prepare(cache):
         print(f"下载/补全官方模型 {REPOSITORY}（主权重约 1.92 GB）：{directory}", file=sys.stderr)
         subprocess.run([
             "modelscope", "download", "--model", REPOSITORY, "--revision", "master",
-            "--local_dir", str(directory), "--exclude", "PP-DocLayoutV2/*", ".eval_results/*",
+            "--local_dir", str(directory), "--exclude", "PP-DocLayoutV*/*", ".eval_results/*",
         ], check=True, stdout=sys.stderr)
         validate_model(directory)
     return MODEL_NAME, directory.resolve()
