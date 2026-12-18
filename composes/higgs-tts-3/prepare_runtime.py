@@ -125,6 +125,7 @@ def fingerprint(commit, base):
         EXTENSIONS / "prepare_quantization.py",
         EXTENSIONS / "higgs_joint.py",
         EXTENSIONS / "prepare_joint.py",
+        EXTENSIONS / "higgs_long_text.py",
     ):
         digest.update(file.read_bytes())
     for package in ("vllm", "vllm-omni", "vllm-omni-metal", "torch", "mlx", "vllm-metal"):
@@ -145,7 +146,7 @@ def package_private(checkout):
     config.write_text(
         text.replace(
             "[tool.setuptools]\n",
-            '[tool.setuptools]\npy-modules = ["higgs_metal_quantization", "higgs_quantization_preparation", "higgs_joint", "higgs_joint_preparation"]\n',
+            '[tool.setuptools]\npy-modules = ["higgs_metal_quantization", "higgs_quantization_preparation", "higgs_joint", "higgs_joint_preparation", "higgs_long_text"]\n',
             1,
         )
     )
@@ -155,6 +156,7 @@ def package_private(checkout):
     )
     shutil.copyfile(EXTENSIONS / "higgs_joint.py", checkout / "higgs_joint.py")
     shutil.copyfile(EXTENSIONS / "prepare_joint.py", checkout / "higgs_joint_preparation.py")
+    shutil.copyfile(EXTENSIONS / "higgs_long_text.py", checkout / "higgs_long_text.py")
     source = checkout / "vllm_omni/model_executor/models/higgs_audio_v3/higgs_audio_v3_code2wav.py"
     text = source.read_text()
     # 两个真实 loader 均先完成 codec 安装，再运行独立加载钩子。
@@ -183,6 +185,77 @@ def package_private(checkout):
             marker,
             "        from higgs_joint import finish_load as finish_joint_load\n"
             "        finish_joint_load(self)\n" + marker,
+            1,
+        )
+    )
+    speech = checkout / "vllm_omni/entrypoints/openai/serving_speech.py"
+    speech_text = speech.read_text()
+    speech_marker = (
+        "            try:\n"
+        "                audio_bytes, media_type = await self._generate_audio_bytes(\n"
+        "                    request,\n"
+        "                    request_id=request_id,\n"
+        "                    usage_out=usage_box,\n"
+        "                    collect=collect,\n"
+        "                    request_arrival_ts=request_arrival_ts,\n"
+        "                )\n"
+    )
+    if speech_text.count(speech_marker) != 1:
+        raise ValueError("上游 serving_speech.py 非流式入口合同变化，拒绝长文本 hook")
+    speech.write_text(
+        speech_text.replace(
+            speech_marker,
+            "            try:\n"
+            "                from higgs_long_text import generate_audio_bytes as _higgs_generate_audio_bytes\n"
+            "                audio_bytes, media_type = await _higgs_generate_audio_bytes(\n"
+            "                    self,\n"
+            "                    request,\n"
+            "                    request_id=request_id,\n"
+            "                    usage_out=usage_box,\n"
+            "                    collect=collect,\n"
+            "                    request_arrival_ts=request_arrival_ts,\n"
+            "                )\n",
+            1,
+        )
+    )
+    adapter_file = checkout / "vllm_omni/entrypoints/openai/tts_adapters/higgs_audio_v3.py"
+    adapter_text = adapter_file.read_text()
+    adapter_marker = "        return apply_max_new_tokens(sampling_params_list, request)\n"
+    if adapter_text.count(adapter_marker) != 1:
+        raise ValueError("上游 higgs_audio_v3.py 采样参数入口合同变化，拒绝私有 hook")
+    adapter_file.write_text(
+        adapter_text.replace(
+            adapter_marker,
+            "        from higgs_long_text import apply_higgs_sampling_overrides\n"
+            "        return apply_higgs_sampling_overrides(sampling_params_list, request)\n",
+            1,
+        )
+    )
+    tok_v2 = checkout / "vllm_omni/model_executor/models/higgs_audio_v2/higgs_audio_v2_tokenizer.py"
+    tok_text = tok_v2.read_text()
+    tok_marker = (
+        "def _encode_ref_audio_codes(\n"
+        "    wav: np.ndarray,\n"
+        "    sr: int,\n"
+        ") -> torch.Tensor:\n"
+    )
+    if tok_text.count(tok_marker) != 1:
+        raise ValueError("上游 higgs_audio_v2_tokenizer.py 编码入口合同变化，拒绝加锁 hook")
+    tok_v2.write_text(
+        tok_text.replace(
+            tok_marker,
+            "import threading as _higgs_threading\n"
+            "_ENCODER_LOCK = _higgs_threading.Lock()\n\n"
+            "def _encode_ref_audio_codes(\n"
+            "    wav: np.ndarray,\n"
+            "    sr: int,\n"
+            ") -> torch.Tensor:\n"
+            "    with _ENCODER_LOCK:\n"
+            "        return _encode_ref_audio_codes_unlocked(wav, sr)\n\n"
+            "def _encode_ref_audio_codes_unlocked(\n"
+            "    wav: np.ndarray,\n"
+            "    sr: int,\n"
+            ") -> torch.Tensor:\n",
             1,
         )
     )
@@ -291,6 +364,7 @@ def prepare():
     for name, source in (
         ("higgs_joint", EXTENSIONS / "higgs_joint.py"),
         ("higgs_joint_preparation", EXTENSIONS / "prepare_joint.py"),
+        ("higgs_long_text", EXTENSIONS / "higgs_long_text.py"),
     ):
         run(
             str(python),

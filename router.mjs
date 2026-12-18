@@ -2,7 +2,7 @@ import querystring from 'querystring';
 
 const targets = {
     'h2o-lightning-4b': {location: '@h2o', limit: 25 * 1024 * 1024},
-    'higgs-audio-v3-tts-4b': {location: '@higgs', limit: 16 * 1024},
+    'higgs-audio-v3-tts-4b': {location: '@higgs', limit: 2 * 1024 * 1024},
     'yue2-3b': {location: '@yue2', limit: 128 * 1024},
     'moss-transcribe-diarize': {location: '@moss', limit: 25 * 1024 * 1024},
     'paddleocr-vl-1.8': {location: '@paddleocr', limit: 25 * 1024 * 1024},
