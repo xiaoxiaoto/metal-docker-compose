@@ -54,7 +54,7 @@ launchctl label 为 `com.local.higgs-tts-3-metal`，配置在 `~/Library/Applica
 
 Omni `/health` 成功时没有旧服务的 JSON 字段；模型身份通过 `/v1/models` 检查。health 就绪不等于语音生成验收通过。
 
-仅供本机使用，无鉴权，不要暴露公网。Nginx保留16KiB请求体限制和关闭代理缓冲；生命周期代理按配置限制请求期限，网关额外容纳冷启动等待。
+仅供本机使用，无鉴权，不要暴露公网。Nginx 按 `router.mjs` 保留 25 MiB 请求体限制（支持直接内联原始 `ref_audio`）和关闭代理缓冲；生命周期代理按配置限制请求期限，网关额外容纳冷启动等待。
 
 ## 生成语音
 
@@ -76,9 +76,53 @@ afplay /tmp/higgs-test.wav
 
 输出验收目标为 24 kHz 单声道 PCM16 WAV。**原来的 `max_frames` 改为 `max_new_tokens`**，调用方必须更新；旧的离线 `generate.py` 已移除，使用上游 HTTP API，避免另外加载一份模型。
 
-请求字段及错误语义遵循上游 Omni；不再承诺旧适配器的 1000 字符/2048 上下文限制或达到帧上限必定拒绝截断。此 profile 的 stage 0 上下文为 8192，默认 token 上限为 2048；长文本要明确设置合理上限并检查生成是否完整。
+请求字段及错误语义遵循上游 Omni；不再承诺旧适配器的 1000 字符/2048 上下文限制或达到帧上限必定拒绝截断。此 profile 的 stage 0 上下文为 8192，默认 token 上限为 2048。
 
-当前仅验证普通文本、非流式 WAV；未验证声音克隆、其他编码、HTTP 流式、取消或生产并发，不能据此承诺这些功能。
+对于带 `ref_audio` 的非流式请求，Higgs 私有 Omni wheel 内的 `higgs_long_text.py` 自动执行参考音频与 `ref_text` 对齐：当原始参考音频较长（> 10.5 秒）且与完整 `ref_text` 语速一致时，按句末标点权重与静音停顿自动对齐并裁剪出 4.5–10.5 秒的 24 kHz 单声道锚点片段及对应 `ref_text`；当检测到 `ref_audio` 与 `ref_text` 长度明显失配（例如音频被截断但仍传全文）时，自动丢弃失配的 `ref_text` 以避免模型复读参考文本覆盖目标内容（可通过 `extra_params` 传 `align_ref=false` 关闭）。对于超过 85 字符的非流式 `wav`/`pcm` 请求，继续执行服务端长文本管线：轻规范化易错小数/百分比/版本号/频率单位（保留 `<|category:tag|>` 控制标签）→ 不破坏小数/缩写/闭合引号的语义分句 → 纯文本首段自举无损 WAV `ref_audio`+`ref_text` 音色锚定（或沿用对齐后的用户 `ref_audio`）与 Anchor + Rolling-Tail 续写 → 默认采用 `temperature=0.75, top_p=0.90` 稳定采样（可通过 `extra_params` 覆盖，或传 `normalize_text=false` / `auto_anchor=false` / `continuation=false` 关闭对应步骤）→ 保守静音裁剪、±6 dB RMS 响度对齐与平滑拼接。85 字符及以内且无 `ref_audio`（或短参考音频已匹配）的短文本完全绕过分块与规范化，保持与离线校准一致。修改 `higgs_long_text.py` 后须通过根目录 `./start.sh higgs` 重建私有 wheel 并重启服务后生效。
+
+当前仅验证非流式 WAV 的普通文本与参考音频音色克隆；未验证其他编码、HTTP 流式、取消或生产并发，不能据此承诺这些功能。
+
+### 带参考音频的长文本音色克隆
+
+将 `REF_AUDIO` 替换为实际存在的干净单人原始 WAV，将 `REF_TEXT` 替换为该音频对应的完整逐字原文（请求体上限 25 MiB，无需在客户端手工截断或重采样；后端会自动重采样并按静音停顿与句界对齐裁剪出合适的锚点音频和对应 `ref_text`）：
+
+```bash
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  'http://127.0.0.1/v1/models'
+
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  --get 'http://127.0.0.1/v1/models' \
+  --data-urlencode 'model=higgs-audio-v3-tts-4b'
+
+REF_AUDIO="/实际路径/参考音色.wav"
+REF_TEXT="这是参考音频里实际说出的完整原文。"
+INPUT_TEXT="在2026年12月的系统复盘会上，团队重点评估了本地语音合成服务在Apple Silicon上的长文本稳定性。当前部署采用vLLM-Omni双阶段架构，以24kHz采样率输出单声道波形，版本号v3.2，整体字错率控制在8.5%以内。通过语义分句、固定参考音频锚定与响度对齐拼接，整篇长文本可以稳定保持同一说话人的自然语调与节奏。"
+
+REF_AUDIO="$REF_AUDIO" REF_TEXT="$REF_TEXT" INPUT_TEXT="$INPUT_TEXT" \
+python3 -c '
+import base64, json, os, pathlib
+b64 = base64.b64encode(pathlib.Path(os.environ["REF_AUDIO"]).read_bytes()).decode("ascii")
+print(json.dumps({
+    "model": "higgs-audio-v3-tts-4b",
+    "input": os.environ["INPUT_TEXT"],
+    "ref_audio": f"data:audio/wav;base64,{b64}",
+    "ref_text": os.environ["REF_TEXT"],
+    "response_format": "wav",
+    "stream": False,
+    "seed": 42,
+    "extra_params": {"temperature": 0.75, "top_p": 0.90, "top_k": 50}
+}, ensure_ascii=False))
+' | \
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 600 \
+  'http://127.0.0.1/v1/audio/speech' \
+  --header 'Content-Type: application/json' \
+  --data-binary @- \
+  --dump-header /tmp/higgs-clone-test.headers \
+  --output /tmp/higgs-clone-test.wav &&
+afplay /tmp/higgs-clone-test.wav
+```
+
+音频和响应头保留在 `/tmp/higgs-clone-test.wav`、`/tmp/higgs-clone-test.headers`，输出目标为 24 kHz 单声道 PCM16 WAV。
 
 ## 逐模型 DynamicEngine 敏感度选择
 

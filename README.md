@@ -450,6 +450,46 @@ afplay /tmp/higgs-test.wav
 
 curl 成功后自动使用 macOS `afplay` 播放，失败则不播放。音频和响应头保留在 `/tmp/higgs-test.wav`、`/tmp/higgs-test.headers`，输出目标为 24 kHz 单声道。使用 `max_new_tokens`，不是旧参数 `max_frames`。
 
+**带参考音频的长文本音色克隆：** 将 `REF_AUDIO` 替换为实际存在的干净单人原始 WAV，将 `REF_TEXT` 替换为该音频对应的完整逐字原文（请求体上限 `25 MiB`，无需在客户端手工截断或重采样；后端会自动重采样并按静音停顿与句界对齐裁剪出合适的锚点音频和对应 `ref_text`，检测到长度明显失配时也会自动防护）：
+
+```bash
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  'http://127.0.0.1/v1/models'
+
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  --get 'http://127.0.0.1/v1/models' \
+  --data-urlencode 'model=higgs-audio-v3-tts-4b'
+
+REF_AUDIO="/Users/zhaodehua/Projects/paggy-media/assets/voices/xiaocao_mix_woman.wav"
+REF_TEXT="今天下午三点的 Sync Meeting 改到 Zoom 上进行，麻烦各位提前把 Q4 的 Roadmap 和 KPI 更新到 Notion 里。另外，新版 TTS 模型已部署到 Production 环境，P99 延迟稳定在 180 毫秒以内，支持 Streaming 流式输出和自定义 Voice Clone。如有问题，欢迎随时在 Slack 频道同步反馈。"
+INPUT_TEXT="在2026年12月的系统复盘会上，团队重点评估了本地语音合成服务在Apple Silicon上的长文本稳定性。当前部署采用vLLM-Omni双阶段架构，以24kHz采样率输出单声道波形，版本号v3.2，整体字错率控制在8.5%以内。通过语义分句、固定参考音频锚定与响度对齐，拼接整篇长文本可以稳定保持同一说话人的自然语调与节奏。"
+
+REF_AUDIO="$REF_AUDIO" REF_TEXT="$REF_TEXT" INPUT_TEXT="$INPUT_TEXT" \
+python3 -c '
+import base64, json, os, pathlib
+b64 = base64.b64encode(pathlib.Path(os.environ["REF_AUDIO"]).read_bytes()).decode("ascii")
+print(json.dumps({
+    "model": "higgs-audio-v3-tts-4b",
+    "input": os.environ["INPUT_TEXT"],
+    "ref_audio": f"data:audio/wav;base64,{b64}",
+    "ref_text": os.environ["REF_TEXT"],
+    "response_format": "wav",
+    "stream": False,
+    "seed": 42,
+    "extra_params": {"temperature": 0.75, "top_p": 0.90, "top_k": 50}
+}, ensure_ascii=False))
+' | \
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 600 \
+  'http://127.0.0.1/v1/audio/speech' \
+  --header 'Content-Type: application/json' \
+  --data-binary @- \
+  --dump-header /tmp/higgs-clone-test.headers \
+  --output /tmp/higgs-clone-test.wav &&
+afplay /tmp/higgs-clone-test.wav
+```
+
+音频和响应头保留在 `/tmp/higgs-clone-test.wav`、`/tmp/higgs-clone-test.headers`，输出目标同为 24 kHz 单声道 PCM16 WAV。后端自动对齐长参考音频为 4.5–10.5 秒锚点，保留 Anchor + Rolling-Tail 长文本跨段续写空间。
+
 ### YuE2：歌词生成歌曲
 
 ```bash
