@@ -1,11 +1,11 @@
 diff --git a/vllm_metal/compiled_mlp.py b/vllm_metal/compiled_mlp.py
-index e4ec726..e48516a 100644
+index e8c2e43..7f5019b 100644
 --- a/vllm_metal/compiled_mlp.py
 +++ b/vllm_metal/compiled_mlp.py
-@@ -82,6 +82,10 @@ class CompiledMLPBlocks:
-             for name, module in model.named_modules()
-             if type(module) in policies
-             and not any(name.startswith(prefix) for prefix in wrapper_prefixes)
+@@ -89,6 +89,10 @@ class CompiledMLPBlocks:
+                 isinstance(child, OffloadedSwitchGLU)
+                 for _, child in module.named_modules()
+             )
 +            and not any(
 +                getattr(child, "metal_requires_eager", False) is True
 +                for _, child in module.named_modules()
@@ -14,7 +14,7 @@ index e4ec726..e48516a 100644
          # Wrap outermost targets only: a target nested inside another (the
          # MoE block's shared-expert MLP) compiles as part of the outer trace.
 diff --git a/vllm_metal/envs.py b/vllm_metal/envs.py
-index 77b9fee..8fbb027 100644
+index 7a13fb6..c6fc117 100644
 --- a/vllm_metal/envs.py
 +++ b/vllm_metal/envs.py
 @@ -110,6 +110,19 @@ def _auto_or_nonnegative_int(name: str, *, unit: str) -> Callable[[], int | str]
@@ -42,10 +42,10 @@ index 77b9fee..8fbb027 100644
      VLLM_METAL_DECODE_PIPELINE: bool = True
      VLLM_METAL_COMPILED_MLP: bool = False
 +    METAL_MODEL_OPTIMIZERS: tuple[str, ...] = ()
-     VLLM_METAL_NATIVE_SAMPLING: bool = False
+     VLLM_METAL_NATIVE_SAMPLING: bool = True
      VLLM_METAL_MLA_KERNEL: bool = False
      VLLM_METAL_DISABLE_NAX: bool = False
-@@ -133,6 +147,7 @@ if TYPE_CHECKING:
+@@ -134,6 +148,7 @@ if TYPE_CHECKING:
      VLLM_METAL_KV_COMMIT_PROBE: bool = True
  
  environment_variables: dict[str, Callable[[], Any]] = {
@@ -53,70 +53,20 @@ index 77b9fee..8fbb027 100644
      # Opt-in PyTorch MPS backend; model capabilities are checked by the worker.
      "VLLM_METAL_BACKEND": _choice("VLLM_METAL_BACKEND", "mlx", ("mlx", "mps")),
      # MLX device type: "gpu" (default) or "cpu".
-diff --git a/vllm_metal/v1/model_runner.py b/vllm_metal/v1/model_runner.py
-index 3a58126..20e60a7 100644
---- a/vllm_metal/v1/model_runner.py
-+++ b/vllm_metal/v1/model_runner.py
-@@ -76,6 +76,7 @@ from vllm_metal.distributed import (
- )
- from vllm_metal.metal import get_ops
- from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
-+from vllm_metal_extensions.model_optimizers import apply_model_optimizers
- from vllm_metal.multimodal import merge_multimodal_embeddings
- from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
- from vllm_metal.v1.cache_policy import ModelCachePolicy
-@@ -701,6 +702,9 @@ class MetalModelRunner:
-         """Load the configured model and derive runtime metadata."""
-         self._model_lifecycle.load()
-         if self._uses_encoder_pooling_backend():
-+            self.model_optimizer_metadata = apply_model_optimizers(
-+                self.model, self.vllm_config
-+            )
-             return
-         if self._diffusion is not None:
-             validate_diffusion_model(self.model)
-@@ -708,6 +712,9 @@ class MetalModelRunner:
-         # cache profiling materialize weights. No-op on the single-stage path.
-         if self.pp is not None:
-             self.apply_pipeline_split(self.pp)
-+        self.model_optimizer_metadata = apply_model_optimizers(
-+            self.model, self.vllm_config
-+        )
-         # Wraps modules in place, so it runs after the split prunes
-         # non-owned layers (load -> split -> install; ordering test pins it).
-         self._model_lifecycle.install_decode_dispatch()
-diff --git a/vllm_metal/v1/stt_model_runner.py b/vllm_metal/v1/stt_model_runner.py
-index c30d4ff..227912f 100644
---- a/vllm_metal/v1/stt_model_runner.py
-+++ b/vllm_metal/v1/stt_model_runner.py
-@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
- from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
- from vllm.v1.sample.sampler import Sampler
- 
-+from vllm_metal_extensions.model_optimizers import apply_model_optimizers
- from vllm_metal.stt.loader import resolve_model_path
- from vllm_metal.stt.policy import STT_SCHED_BLOCK_BYTES, STT_SCHED_NOMINAL_HEAD_SIZE
- from vllm_metal.stt.runtime import STTRuntimeAdapter
-@@ -72,6 +73,7 @@ class STTModelRunner:
-         )
-         model = load_stt_model(model_name, self.model_config.dtype)
-         self.model = model
-+        self.model_optimizer_metadata = apply_model_optimizers(model, self.vllm_config)
-         self.tokenizer = None
-         self._stt_runtime_adapter = model.create_runtime_adapter(model_name)
- 
+diff --git a/vllm_metal/pytorch_backend/mps_ops.mm b/vllm_metal/pytorch_backend/mps_ops.mm
+index f882313..0f65007 100644
 --- a/vllm_metal/pytorch_backend/mps_ops.mm
 +++ b/vllm_metal/pytorch_backend/mps_ops.mm
-@@ -5,6 +5,8 @@
- #include <torch/extension.h>
+@@ -6,6 +6,8 @@
  #include <ATen/mps/MPSStream.h>
  #include <ATen/native/mps/OperationUtils.h>
+ #include <atomic>
 +#include <mach/mach.h>
 +#include <mutex>
+ #include <stdexcept>
  #include <string>
  #include <unordered_map>
- 
-@@ -28,6 +30,51 @@
+@@ -49,6 +51,51 @@ class PagedAttention {
    id<MTLLibrary> nax_library_ = nil;
    std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines_;
    int gpu_cores_;
@@ -168,7 +118,7 @@ index c30d4ff..227912f 100644
  
    id<MTLComputePipelineState> pipeline(const std::string& name, bool split = false,
                                        int window_q = 0) {
-@@ -71,8 +118,9 @@
+@@ -92,8 +139,9 @@ class PagedAttention {
    }
  
   public:
@@ -180,7 +130,7 @@ index c30d4ff..227912f 100644
      @autoreleasepool {
        auto device = at::mps::getCurrentMPSStream()->device();
        NSError* error = nil;
-@@ -100,8 +148,16 @@
+@@ -121,8 +169,16 @@ class PagedAttention {
                 const Tensor& blocks, const Tensor& lens, const Tensor& cu,
                 const Tensor& out, int max_seq_len, double scale,
                 int sliding_window, double softcap, int window_seqlen_q) {
@@ -197,7 +147,7 @@ index c30d4ff..227912f 100644
      TORCH_CHECK(q.dim() == 3 && q.is_contiguous() &&
                  (q.size(2) == 64 || q.size(2) == 96 || q.size(2) == 128 ||
                   q.size(2) == 256 || q.size(2) == 512),
-@@ -125,7 +181,10 @@
+@@ -146,7 +202,10 @@ class PagedAttention {
                  "Attention metadata must be contiguous");
      const int tokens = q.size(0), heads = q.size(1), kv_heads = kc.size(2);
      const int seqs = lens.numel();
@@ -209,7 +159,7 @@ index c30d4ff..227912f 100644
      TORCH_CHECK(k.sizes() == v.sizes() && k.dim() == 3 && k.size(0) == tokens &&
                  k.size(1) == kv_heads && k.size(2) == head_size &&
                  k.stride(2) == 1 && k.stride(1) == head_size &&
-@@ -152,15 +211,24 @@
+@@ -173,15 +232,24 @@ class PagedAttention {
              dt, dt, dt, head_size, block_size, split ? kPartitionSize : 0);
      auto attn = pipeline(name, split, window_q);
      id<MTLComputePipelineState> reduce = nil;
@@ -238,9 +188,9 @@ index c30d4ff..227912f 100644
      at::mps::dispatch_sync_with_rethrow(stream->queue(), ^{
        @autoreleasepool {
          auto enc = stream->commandEncoder();
-@@ -227,6 +295,8 @@
-         &hardware::override_detected_gpu_core_count_for_test);
-   m.def("nax_supported", &nax_supported);
+@@ -251,6 +319,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+   m.def("_override_max_buffer_length_for_test",
+         &override_max_buffer_length_for_test);
    pybind11::class_<PagedAttention>(m, "PagedAttention")
 -      .def(pybind11::init<const std::string&, const std::string&, int>())
 +      .def(pybind11::init<const std::string&, const std::string&, int, bool>(),
@@ -248,9 +198,11 @@ index c30d4ff..227912f 100644
 +           pybind11::arg("reuse_scratch") = false)
        .def("forward", &PagedAttention::forward);
  }
+diff --git a/vllm_metal/pytorch_backend/mps_ops.py b/vllm_metal/pytorch_backend/mps_ops.py
+index 95d0a5a..fbb8a50 100644
 --- a/vllm_metal/pytorch_backend/mps_ops.py
 +++ b/vllm_metal/pytorch_backend/mps_ops.py
-@@ -62,4 +62,7 @@
+@@ -62,7 +62,10 @@ def get_mps_ops():
              )
          except (OSError, RuntimeError) as exc:
              logger.warning("NAX unavailable; using the non-NAX fallback: %s", exc)
@@ -259,9 +211,14 @@ index c30d4ff..227912f 100644
 +        str(path), nax_path, gpu_cores,
 +        "gpu_ops" in envs.METAL_MODEL_OPTIMIZERS,
 +    )
+ 
+ 
+ @cache
+diff --git a/vllm_metal/pytorch_backend/normalization.py b/vllm_metal/pytorch_backend/normalization.py
+index 2a0d60d..a87e5bc 100644
 --- a/vllm_metal/pytorch_backend/normalization.py
 +++ b/vllm_metal/pytorch_backend/normalization.py
-@@ -53,6 +53,16 @@
+@@ -64,6 +64,16 @@ def fused_add_rms_norm(
      variance_size: int | None = None,
  ) -> tuple[torch.Tensor, torch.Tensor]:
      assert weight is not None
@@ -275,24 +232,14 @@ index c30d4ff..227912f 100644
 +            and aot_kernels.supports_add_rms_norm(x, x_residual, weight)
 +        ):
 +            return aot_kernels.add_rms_norm(x, x_residual, weight, epsilon)
-     # vLLM computes variance from the unrounded FP32 residual sum.
-     summed = x.float() + x_residual.float()
-     # An explicit weight selects PyTorch's fused MPS kernel. Use FP32 ones
---- a/vllm_metal/pytorch_backend/worker.py
-+++ b/vllm_metal/pytorch_backend/worker.py
-@@ -99,6 +99,9 @@
-         if not torch.backends.mps.is_available():
-             raise RuntimeError("The experimental backend requires PyTorch MPS")
-         configure_mps(self.vllm_config)
-+        from vllm_metal_extensions.ops.gpu import register_mps_ops
-+
-+        register_mps_ops(self.vllm_config)
-         self.device = torch.device("mps:0")
-         init_worker_distributed_environment(
-             self.vllm_config,
+     if (
+         x.ndim == 2
+         and x.is_contiguous()
+diff --git a/vllm_metal/pytorch_backend/runner.py b/vllm_metal/pytorch_backend/runner.py
+index 3e0797d..2557a24 100644
 --- a/vllm_metal/pytorch_backend/runner.py
 +++ b/vllm_metal/pytorch_backend/runner.py
-@@ -34,6 +34,11 @@
+@@ -34,6 +34,11 @@ class MPSModelRunner(GPUModelRunner):
          self.vllm_config.load_config.device = "mps"
          with set_current_vllm_config(self.vllm_config):
              super().load_model(*args, **kwargs)
@@ -304,9 +251,77 @@ index c30d4ff..227912f 100644
  
      def initialize_kv_cache(self, kv_cache_config, *args, **kwargs):
          super().initialize_kv_cache(kv_cache_config, *args, **kwargs)
+diff --git a/vllm_metal/pytorch_backend/worker.py b/vllm_metal/pytorch_backend/worker.py
+index 9024c9b..57083c7 100644
+--- a/vllm_metal/pytorch_backend/worker.py
++++ b/vllm_metal/pytorch_backend/worker.py
+@@ -99,6 +99,9 @@ class MPSWorker(MetalWorker):
+         if not torch.backends.mps.is_available():
+             raise RuntimeError("The experimental backend requires PyTorch MPS")
+         configure_mps(self.vllm_config, omni=self.is_omni)
++        from vllm_metal_extensions.ops.gpu import register_mps_ops
++
++        register_mps_ops(self.vllm_config)
+         # PyTorch proactively reclaims cached heaps past its low watermark, 1.4x
+         # the recommended working set by default. Metal runs out before that on
+         # small Macs, so start reclaiming at the configured budget instead.
+diff --git a/vllm_metal/v1/model_runner.py b/vllm_metal/v1/model_runner.py
+index 8999297..9d48b68 100644
+--- a/vllm_metal/v1/model_runner.py
++++ b/vllm_metal/v1/model_runner.py
+@@ -75,6 +75,7 @@ from vllm_metal.distributed import (
+ )
+ from vllm_metal.metal import get_ops
+ from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
++from vllm_metal_extensions.model_optimizers import apply_model_optimizers
+ from vllm_metal.multimodal import merge_multimodal_embeddings
+ from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
+ from vllm_metal.v1.cache_policy import ModelCachePolicy
+@@ -694,6 +695,9 @@ class MetalModelRunner:
+         """Load the configured model and derive runtime metadata."""
+         self._model_lifecycle.load()
+         if self._uses_encoder_pooling_backend():
++            self.model_optimizer_metadata = apply_model_optimizers(
++                self.model, self.vllm_config
++            )
+             return
+         if self._diffusion is not None:
+             validate_diffusion_model(self.model)
+@@ -701,6 +705,9 @@ class MetalModelRunner:
+         # cache profiling materialize weights. No-op on the single-stage path.
+         if self.pp is not None:
+             self.apply_pipeline_split(self.pp)
++        self.model_optimizer_metadata = apply_model_optimizers(
++            self.model, self.vllm_config
++        )
+         # Wraps modules in place, so it runs after the split prunes
+         # non-owned layers (load -> split -> install; ordering test pins it).
+         self._model_lifecycle.install_decode_dispatch()
+diff --git a/vllm_metal/v1/stt_model_runner.py b/vllm_metal/v1/stt_model_runner.py
+index ac8f209..9f8c9d5 100644
+--- a/vllm_metal/v1/stt_model_runner.py
++++ b/vllm_metal/v1/stt_model_runner.py
+@@ -29,6 +29,7 @@ from vllm.v1.kv_cache_interface import (
+ )
+ from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
+ 
++from vllm_metal_extensions.model_optimizers import apply_model_optimizers
+ from vllm_metal.stt.loader import resolve_model_path
+ from vllm_metal.stt.policy import STT_SCHED_BLOCK_BYTES, STT_SCHED_NOMINAL_HEAD_SIZE
+ from vllm_metal.stt.runtime import STTRuntimeAdapter
+@@ -71,6 +72,7 @@ class STTModelRunner:
+         )
+         model = load_stt_model(model_name, self.model_config.dtype)
+         self.model = model
++        self.model_optimizer_metadata = apply_model_optimizers(model, self.vllm_config)
+         self._stt_runtime_adapter = model.create_runtime_adapter(model_name)
+ 
+     def warm_up(self) -> None:
+diff --git a/vllm_metal/v1/worker.py b/vllm_metal/v1/worker.py
+index 4b37aa3..ed74f20 100644
 --- a/vllm_metal/v1/worker.py
 +++ b/vllm_metal/v1/worker.py
-@@ -211,7 +211,15 @@
+@@ -217,7 +217,15 @@ class MetalWorker(WorkerBase):
  
      def load_model(self) -> None:
          """Load the model onto the Metal device."""
@@ -323,7 +338,7 @@ index c30d4ff..227912f 100644
  
      def determine_available_memory(self) -> int:
          """Determine available memory for KV cache.
-@@ -490,6 +498,13 @@
+@@ -492,6 +500,13 @@ class MetalWorker(WorkerBase):
              self._metal_profiler.shutdown()
              self._metal_profiler = None
  

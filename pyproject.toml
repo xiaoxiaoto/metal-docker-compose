@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-metal-extensions"
-version = "0.1.0"
+version = "0.34.0"
 description = "Apple Silicon 本机模型部署与共享后端依赖"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "vllm==0.32.0+cpu",
-    "vllm-metal==0.32.0",
-    "vllm-omni==0.32.0.dev0",
-    "vllm-omni-metal==0.32.0.dev0",
+    "vllm==0.34.0+cpu",
+    "vllm-metal==0.34.0",
+    "vllm-omni==0.34.0",
+    "vllm-omni-metal==0.34.0",
     "pip>=25.3",
     "setuptools>=77,<81",
 ]
@@ -38,14 +38,14 @@ required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm6
 override-dependencies = ["triton==3.8.0+cpu; sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
 [tool.uv.sources]
-vllm = { url = "https://github.com/vllm-project/vllm/archive/5df63a7203cdb9328d824a27b682e77c7b9928be.tar.gz" }
-vllm-metal = { git = "https://github.com/vllm-project/vllm-metal.git", rev = "6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d" }
-vllm-omni = { git = "https://github.com/vllm-project/vllm-omni.git", rev = "9842ebc17cf1d9c6b440ecb6a79039162f68a1dd" }
-vllm-omni-metal = { git = "https://github.com/xiaoxiaoto/vllm-omni-metal.git", rev = "5774df7d720b3a8c6d32035729b42c31e480f346" }
+vllm = { url = "https://github.com/vllm-project/vllm/archive/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.tar.gz" }
+vllm-metal = { git = "https://github.com/vllm-project/vllm-metal.git", rev = "d1447c4a539b86166ae85293d269fbdfada47753" }
+vllm-omni = { git = "https://github.com/vllm-project/vllm-omni.git", rev = "06a28821a7f72bdb436c3df656b10f67fded0846" }
+vllm-omni-metal = { git = "https://github.com/xiaoxiaoto/vllm-omni-metal.git", rev = "7a99c646c572ab0fb799e72ae9c41ccd75854590" }
 
 [tool.uv.extra-build-variables]
-vllm = { VLLM_TARGET_DEVICE = "cpu", VLLM_VERSION_OVERRIDE = "0.32.0+cpu", VLLM_USE_PRECOMPILED = "0", VLLM_USE_PRECOMPILED_RUST = "0" }
-vllm-omni = { VLLM_OMNI_TARGET_DEVICE = "cpu", VLLM_OMNI_VERSION_OVERRIDE = "0.32.0.dev0+cpu" }
+vllm = { VLLM_TARGET_DEVICE = "cpu", VLLM_VERSION_OVERRIDE = "0.34.0+cpu", VLLM_USE_PRECOMPILED = "0", VLLM_USE_PRECOMPILED_RUST = "0" }
+vllm-omni = { VLLM_OMNI_TARGET_DEVICE = "cpu", VLLM_OMNI_VERSION_OVERRIDE = "0.34.0+cpu" }
 
 [project.entry-points."vllm_metal.model_optimizers"]
 dynamic_quantization = "vllm_metal_extensions.quantization.provider:configure_vllm_model"

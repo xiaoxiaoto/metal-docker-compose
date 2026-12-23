@@ -4,11 +4,11 @@
 COMPATIBLE_SOURCES = {
     "vllm-metal": {
         "git": "https://github.com/vllm-project/vllm-metal.git",
-        "rev": "6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d",
+        "rev": "d1447c4a539b86166ae85293d269fbdfada47753",
     },
     "vllm-omni-metal": {
         "git": "https://github.com/xiaoxiaoto/vllm-omni-metal.git",
-        "rev": "5774df7d720b3a8c6d32035729b42c31e480f346",
+        "rev": "7a99c646c572ab0fb799e72ae9c41ccd75854590",
     },
 }
 

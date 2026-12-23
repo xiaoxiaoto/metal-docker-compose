@@ -112,7 +112,7 @@ index dbf10bc..340d73d 100644
          if self._pinned is None or self._pinned.shape[1] < count:
 -            self._pinned = torch.empty((2, max(count, 64)), dtype=torch.long, pin_memory=True)
 +            self._pinned = torch.empty((2, max(count, 64)), dtype=torch.long, pin_memory=logits.is_cuda)
-         host = self._pinned[:, :count]
+         host = self._pinned.view(-1)[: 2 * count].view(2, count)
 -        # Async into pinned memory; the next sample() call resolves it.
 -        host.copy_(drawn, non_blocking=True)
 -        event = torch.Event()

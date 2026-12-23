@@ -100,7 +100,6 @@ def fingerprint(latest):
         "common_env/check_backend.py", "common_env/prepare_native.py",
         "common_env/prepare_optimizations.py",
         "extensions/vllm_metal/patches/vllm-metal-model-optimizers.patch",
-        "extensions/vllm_omni_metal/vllm-omni-metal-scratch-budget.patch",
     ):
         digest.update((PROJECT / name).read_bytes())
     verifier = runpy.run_path(str(SCRIPTS / "prepare_optimizations.py"))
