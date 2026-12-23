@@ -9,8 +9,6 @@
 默认量化 off、provider 列表为空。dynamic 须显式选择 `dynamic_quantization` 并提供绝对路径批准 profile；
 ANE 和 streaming 同样须显式选择各自 provider 并提供绝对路径 profile。没有完整真实任务批准时保持 off。
 
-**当前阻塞：** 私有准备器要求 `vllm-metal==0.31.0` 和 `mlx-audio` 0.5.8 或 0.5.9，而共享锁使用 Metal 0.32.0，版本门禁会拒绝准备。须验证并更新 STT 适配兼容性后才能部署；不要绕过或放宽门禁。
-
 参考 [官方模型卡](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) 与 `../higgs-tts-3/`。**不使用 vLLM-Omni，不自建 HTTP server。**
 根目录将本模型配置为 **dynamic，空闲300秒卸载**。每次根目录启动（包括默认/gateway/lifecycle）先安全停止所有依赖模型、删除历史共享环境和私有 overlay，再重建共享后端；停止失败不删除，构建失败不回退。`./start.sh moss` 每次调用本目录 `./start.sh --prepare-only` 重建私有环境和 plist，首次推理才离线加载。权重、下载缓存及日志保留；参数以本次设置为准。详见[根目录重建合同](../../README.md#每次根目录启动前重建共享环境)。
 
@@ -21,7 +19,7 @@ ANE 和 streaming 同样须显式选择各自 provider 并提供绝对路径 pro
 
 vLLM 已实现 `MossTranscribeDiarizeForConditionalGeneration`：Whisper 音频 encoder → adaptor → Qwen3 decoder，以及音频 processor、转写 prompt 和 `diarized_json` 输出解析。官方 CUDA 路径直接使用这套实现。
 
-vLLM Metal 的 STT 路径则通过 MLX 执行模型，不直接运行 CUDA/PyTorch 模型类；当前上游 STT registry 只有 Whisper / Qwen3-ASR，不能因为 vLLM 注册了 MOSS 就直接加载它。另一方面，已安装的 `mlx-audio 0.5.8` 有完整 MOSS 模型实现，因此本目录只补上缺失的桥接：
+vLLM Metal 的 STT 路径则通过 MLX 执行模型，不直接运行 CUDA/PyTorch 模型类；当前上游 STT registry 只有 Whisper / Qwen3-ASR，不能因为 vLLM 注册了 MOSS 就直接加载它。另一方面，已安装的 `mlx-audio 0.6.10` 有完整 MOSS 模型实现，因此本目录只补上缺失的桥接：
 
 - `moss_metal.py`：进程内注册 MOSS STT constructor；保留 vLLM processor 产生的 mel、每 chunk 有效长度和 chunk 数量；复用 mlx-audio 的 encoder / adaptor / decoder，逐 chunk 编码。
 - 复用原生 vLLM Metal `STTModelRunner`，不复制 scheduler、模型或服务器。请求级采样走 `STTSampling`，每次请求新建 decode cache；不伪造达到 token 预算后的 EOS。
@@ -31,9 +29,9 @@ vLLM Metal 的 STT 路径则通过 MLX 执行模型，不直接运行 CUDA/PyTor
 
 ## 启停
 
-需要 Apple Silicon、macOS 15+、Homebrew、Python 3.11+（根控制脚本与启动引导）、可用的 `modelscope` CLI；根目录总代理另需 Docker Compose。模型实际使用 uv 托管的 Python `>=3.12,<3.13` 共享运行时。共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，以 `uv sync --locked` 非 editable 安装：vLLM/Metal `0.32.0`，Omni 固定 `9842ebc17cf1d9c6b440ecb6a79039162f68a1dd`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `5774df7d720b3a8c6d32035729b42c31e480f346`。共享准备不依赖相邻源码，保留官方联网预检但不随 main 自动升级，MPS 与 `pip check` 等验证通过后才激活；详见[根目录合同](../../README.md)。
+需要 Apple Silicon、macOS 15+、Homebrew、Python 3.11+（根控制脚本与启动引导）、可用的 `modelscope` CLI；根目录总代理另需 Docker Compose。模型实际使用 uv 托管的 Python `>=3.12,<3.13` 共享运行时。共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，以 `uv sync --locked` 非 editable 安装：vLLM/Metal/Omni/Omni Metal `0.34.0`，Omni 固定 `06a28821a7f72bdb436c3df656b10f67fded0846`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `39d991905270d58ce92cb6bf2c5316151591268a`。共享准备不依赖相邻源码，保留官方联网预检但不随 main 自动升级，MPS 与 `pip check` 等验证通过后才激活；详见[根目录合同](../../README.md)。
 
-vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `5df63a7203cdb9328d824a27b682e77c7b9928be` 与 `vllm-project/vllm-metal` 的 `6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d`（v0.32.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
+vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` 与 `vllm-project/vllm-metal` 的 `d1447c4a539b86166ae85293d269fbdfada47753`（v0.34.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
 
 只准备、不立即加载：
 

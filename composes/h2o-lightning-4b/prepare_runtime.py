@@ -22,9 +22,10 @@ from importlib.metadata import distribution, version
 PROJECT = Path(__file__).resolve().parent
 SOURCE = PROJECT.parents[2] / "vllm-metal"
 REPOSITORY = "https://github.com/vllm-project/vllm-metal.git"
-COMMIT = "6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d"
-METAL_VERSION = "0.32.0"
-MLX_VERSION = "0.32.2"
+COMMIT = "d1447c4a539b86166ae85293d269fbdfada47753"
+METAL_VERSION = "0.34.0"
+MLX_VERSION = "0.32.4"
+MLX_VLM_VERSION = "0.7.11"
 PATCH = PROJECT.parents[1] / "extensions/vllm_metal/patches/h2o-lightning-4b-bidirectional.patch"
 SHARED_PATCH = PROJECT.parents[1] / "extensions/vllm_metal/patches/vllm-metal-model-optimizers.patch"
 
@@ -44,14 +45,14 @@ def sha256(path):
 def installed_resources():
     """只复用已校验发行 wheel 的原生资源，不在启动/请求期编译。"""
     for name, expected in (("vllm-metal", METAL_VERSION), ("mlx", MLX_VERSION),
-                           ("mlx-metal", MLX_VERSION), ("mlx-vlm", "0.7.6")):
+                           ("mlx-metal", MLX_VERSION), ("mlx-vlm", MLX_VLM_VERSION)):
         if version(name) != expected:
             raise ValueError(f"补丁只验证 {name}=={expected}，实际为 {version(name)}")
     package = distribution("vllm-metal")
     verifier = runpy.run_path(str(PROJECT.parents[1] / "common_env" / "prepare_optimizations.py"))
     verifier["verify_patched_package"]("vllm-metal", package)
     verifier["verify_patched_package"]("vllm-metal-extensions")
-    verifier["verify_patched_package"]("vllm-omni-metal")
+    verifier["verify_official_source"]("vllm-omni-metal", distribution("vllm-omni-metal"))
     resources = {}
     for entry in package.files or ():
         relative = Path(str(entry))
@@ -79,16 +80,23 @@ def installed_resources():
 
 def checkout_source(destination):
     """从固定 commit 导出干净副本；不覆盖或修改相邻源码工作区。"""
+    used_local = False
     if SOURCE.is_dir():
         origin = subprocess.check_output(
             ["git", "-C", str(SOURCE), "remote", "get-url", "origin"], text=True,
         ).strip().removesuffix("/")
         if origin.removesuffix(".git") != REPOSITORY.removesuffix(".git"):
             raise ValueError(f"相邻 vllm-metal 不是已确认的官方来源：{origin}")
-        archive = subprocess.check_output(["git", "-C", str(SOURCE), "archive", COMMIT])
-        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-            tar.extractall(destination, filter="data")
-    else:
+        has_commit = subprocess.run(
+            ["git", "-C", str(SOURCE), "cat-file", "-e", f"{COMMIT}^{{tree}}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if has_commit:
+            archive = subprocess.check_output(["git", "-C", str(SOURCE), "archive", COMMIT])
+            with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+                tar.extractall(destination, filter="data")
+            used_local = True
+    if not used_local:
         run("git", "init", "-q", str(destination))
         run("git", "-C", str(destination), "fetch", "-q", "--depth", "1", REPOSITORY, COMMIT)
         run("git", "-C", str(destination), "checkout", "-q", "--detach", "FETCH_HEAD")

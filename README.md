@@ -72,9 +72,7 @@ YuE2 和 SeedVR2 的 Omni 适配只接受 `dynamic_quantization`；Qwen-Image �
 Higgs 与 YuE2 的旧 Omni ANE 后端开关在 plist 内固定关闭，不作为用户配置入口。
 已运行的服务和已有 plist 不会因源码修改自动更新；重建共享后端会停止依赖模型并
 可能中断在途请求，应先确认影响，再按对应模型 README 重新准备和验收。
-Qwen-Image 与 SeedVR2 私有准备器固定 Omni `9534efe...`，根共享后端固定
-`9842ebc...`，来源门禁拒绝该组合。需完成版本适配与验收，不得放宽门禁。
-MOSS 私有准备器要求 vllm-metal 0.31.0，而共享锁使用 0.32.0；版本门禁会拒绝准备，须先适配并验证 STT。
+各模型私有准备器均严格校验与共享锁一致的固定来源及版本门禁，不得放宽门禁。
 
 共享及私有ready校验使用选定Python `-I` 导入
 `quantization.capture`／`adapter`／`runtime`；共享指纹覆盖配置、锁文件及校验源码，Git commit 固定远端实现；私有 overlay 保留各自源码指纹。
@@ -192,9 +190,9 @@ Higgs、YuE2 和 MOSS 的启停脚本不操作总代理。H2O shim 由 `composes
 
 共享后端的 Python 版本、直接依赖与来源统一声明在根目录 `pyproject.toml`，完整运行依赖由 `uv.lock` 锁定，`.python-version` 选择 3.12。需预先安装 uv 0.11.7+；引导准备/版本校验脚本的 `python3` 需 3.11+（标准库 `tomllib`），共享后端固定为 **uv 托管的 CPython 3.12**，匹配 Metal wheel 的 cp312 ABI，不选系统、Homebrew 或 Conda 解释器。准备器从 `requires-python` 读取版本范围，先安装/发现托管解释器，再检查锁文件是否与声明一致；这些步骤失败均不停止现有服务。uv 的托管 Python 不属于共享环境清理范围，不要在依赖环境使用期间执行 `uv python uninstall`。
 
-四个核心包均从 GitHub 固定 commit 的源码安装，来源统一在 `pyproject.toml` 声明，由 `uv.lock` 锁定解析结果：vLLM 来自 [vllm-project/vllm](https://github.com/vllm-project/vllm) 的 `5df63a7203cdb9328d824a27b682e77c7b9928be`，使用该 commit 的官方源码归档并锁定 SHA256，避免抓取整个 Git 历史；Metal 来自 [vllm-project/vllm-metal](https://github.com/vllm-project/vllm-metal) 的 `6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d`（均 v0.32.0）；Omni 来自官方仓库 `9842ebc17cf1d9c6b440ecb6a79039162f68a1dd`；Omni Metal 来自 [指定仓库](https://github.com/xiaoxiaoto/vllm-omni-metal) 的 `5774df7d720b3a8c6d32035729b42c31e480f346`。uv 隔离构建非 editable wheel，不使用这些包的官方预编译 wheel，也不读取相邻源码仓库或运行其安装脚本。vLLM 使用上游 CPU 构建目标并禁用预编译扩展复用，它是 Metal 插件底座，不代表模型 CPU fallback。模型私有补丁/overlay 继续由各模型准备器维护，不并入基础依赖。
+四个核心包均从 GitHub 固定 commit 的源码安装，来源统一在 `pyproject.toml` 声明，由 `uv.lock` 锁定解析结果：vLLM 来自 [vllm-project/vllm](https://github.com/vllm-project/vllm) 的 `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`，使用该 commit 的官方源码归档并锁定 SHA256，避免抓取整个 Git 历史；Metal 来自 [vllm-project/vllm-metal](https://github.com/vllm-project/vllm-metal) 的 `d1447c4a539b86166ae85293d269fbdfada47753`（均 v0.34.0）；Omni 来自官方仓库 `06a28821a7f72bdb436c3df656b10f67fded0846`；Omni Metal 来自 [指定仓库](https://github.com/xiaoxiaoto/vllm-omni-metal) 的 `39d991905270d58ce92cb6bf2c5316151591268a`。uv 隔离构建非 editable wheel，不使用这些包的官方预编译 wheel，也不读取相邻源码仓库或运行其安装脚本。vLLM 使用上游 CPU 构建目标并禁用预编译扩展复用，它是 Metal 插件底座，不代表模型 CPU fallback。模型私有补丁/overlay 继续由各模型准备器维护，不并入基础依赖。
 
-根扩展的 Omni 依赖按 PEP 440 固定公共版本 `0.32.0.dev0`，允许同一公共版本的模型私有 local 标记；共享环境仍由 `uv.lock` 和固定 commit 选择 `0.32.0.dev0+cpu`。私有 overlay 必须独立校验来源、补丁、实际版本和 RECORD，不能仅凭公共版本认定兼容。私有环境复用已校验基础环境的 pip，仍执行完整 `pip check`。
+根扩展的 Omni 依赖按 PEP 440 固定公共版本 `0.34.0`，允许同一公共版本的模型私有 local 标记；共享环境仍由 `uv.lock` 和固定 commit 选择 `0.34.0+cpu`。私有 overlay 必须独立校验来源、补丁、实际版本和 RECORD，不能仅凭公共版本认定兼容。私有环境复用已校验基础环境的 pip，仍执行完整 `pip check`。
 
 源码构建还需完整 Xcode、macOS SDK 26.2+、可用 Metal/clang++ 编译器和 Rust/Cargo，准备器在停止服务前检查工具链。`vllm-metal` 的 wheel 打包不会自动编译原生扩展，因此安装后由 `common_env/prepare_native.py` 调用上游构建接口，准备 MLX/MPS launcher 和 Metal 库，并将真实产物的 SHA256/大小登记到安装包 RECORD，维持 H2O 私有 overlay 的完整性合同；登记前后均核对原 wheel 源码，不能通过重算记录掩盖源码变更。随后构建 Omni Metal 的 Torch-stream launcher；这些操作只发生在准备阶段，不在请求期间编译。
 
@@ -202,7 +200,7 @@ Higgs、YuE2 和 MOSS 的启停脚本不操作总代理。H2O shim 由 `composes
 
 升级须显式修改 `pyproject.toml` 的版本/来源 commit，再执行 `uv lock --python 3.12 --managed-python` 并验证新组合；仅刷新锁文件不代表已部署。启动只执行锁文件一致性检查和 `uv sync --locked`，不改锁、不跟随 main 升级，也不使用根目录 `.venv` 作为模型后端。不要用普通 `uv sync` 代替部署入口，它不会执行安全停机、MPS 构建验收或发布 `current`。
 
-1. 获取共享准备锁，联网查询官方 vLLM / Metal 最新稳定标签与 Omni main commit，仅报告上游发布信息；网络失败或返回无效仍拒绝准备。实际安装由 `pyproject.toml` 的版本和固定源码 commit、`uv.lock` 决定，不因官方发布新版拒绝项目锁定版本，也不自动升级。当前核心为 vLLM/Metal `0.32.0`、Omni/Omni Metal `0.32.0.dev0`；构建版本覆盖必须与依赖声明一致。固定来源兼容门禁、安装后版本/来源及 MPS 验收仍必须通过；停止服务前检查 uv 托管 Python 和锁文件一致性。远端最新标签和 main 前移不参与环境指纹。
+1. 获取共享准备锁，联网查询官方 vLLM / Metal 最新稳定标签与 Omni main commit，仅报告上游发布信息；网络失败或返回无效仍拒绝准备。实际安装由 `pyproject.toml` 的版本和固定源码 commit、`uv.lock` 决定，不因官方发布新版拒绝项目锁定版本，也不自动升级。当前核心为 vLLM/Metal/Omni/Omni Metal `0.34.0`；构建版本覆盖必须与依赖声明一致。固定来源兼容门禁、安装后版本/来源及 MPS 验收仍必须通过；停止服务前检查 uv 托管 Python 和锁文件一致性。远端最新标签和 main 前移不参与环境指纹。
 2. 原子 drain 并停止生命周期管理器；有在途、加载或未确认完成的请求时拒绝。随后按逆序执行全部模型停止入口，包括 H2O shim；任一步失败不删除环境。
 3. 核对 launchctl 任务退出、无残留进程引用环境后，仅删除 `~/.local/share/local-model-backend/runtime/<16位指纹>/`、`overlays/<模型>/<16位指纹>/` 和 `current` 链接。拒绝符号链接环境及异常所有权；其他资产、权重、下载缓存和日志保留。
 4. 设置 `UV_PROJECT_ENVIRONMENT` 指向当前指纹的空目录，以 `uv sync --locked --no-dev --no-editable` 安装根扩展包与完整锁定依赖；强制 uv 托管解释器，核对新环境的基础解释器与预检选择一致。源码包由 uv 隔离构建非 editable wheel，不修改本地源仓库、Homebrew 或系统 Python。
@@ -248,7 +246,7 @@ python3 composes/h2o-lightning-4b/prepare.py --check-model
 `composes/h2o-lightning-4b/model-release.json` 固定必需文件的官方大小和摘要，包含完整权重 SHA256；准备器流式读取，不反序列化或执行模型代码。缺少新版文件、旧缓存、混用不同 revision 或额外根目录权重会明确失败，且在共享后端升级前检查。HF 快照的同仓库 blobs 相对链接也会保留到只读容器挂载；详细下载、运行合同与未来升级命令见 [H2O 部署说明](composes/h2o-lightning-4b/README.md)。
 
 
-**部署基于 vLLM Metal，支持 two-way、one-way 与 BOX 的原生补丁路径。** `extensions/vllm_metal/patches/h2o-lightning-4b-bidirectional.patch` 固定官方 Metal `v0.32.0` commit `6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d`；准备器先 `git apply --check`，再构建非 editable wheel 到 H2O 私有 overlay，不修改基础安装、共享 `current`，不引入社区 facade 或其他推理框架。shim 默认双向，保留官方启动探针；显式 `causal` 切单向，`type=box` 开启同引擎因果图像定位生成。安全部署关闭整个引擎的 prefix cache/chunked prefill，整段预算40960；one-way 也不复用前缀缓存。模型 BF16 与真正 FP32 head 合同不降低，详细限制见模型 README。
+**部署基于 vLLM Metal，支持 two-way、one-way 与 BOX 的原生补丁路径。** `extensions/vllm_metal/patches/h2o-lightning-4b-bidirectional.patch` 固定官方 Metal `v0.34.0` commit `d1447c4a539b86166ae85293d269fbdfada47753`；准备器先 `git apply --check`，再构建非 editable wheel 到 H2O 私有 overlay，不修改基础安装、共享 `current`，不引入社区 facade 或其他推理框架。shim 默认双向，保留官方启动探针；显式 `causal` 切单向，`type=box` 开启同引擎因果图像定位生成。安全部署关闭整个引擎的 prefix cache/chunked prefill，整段预算40960；one-way 也不复用前缀缓存。模型 BF16 与真正 FP32 head 合同不降低，详细限制见模型 README。
 
 **Two-way：SystemOne choice / noul / score。** `/v1/systemone` 无需提供 `model`，请求使用 `state` 和对象形式的 `questions`。下例询问优先级、是否影响所有客户与紧急程度，显式指定 `attention_mode=bidirectional`；改为 `causal` 即可比较 one-way，省略默认双向。
 
@@ -697,7 +695,7 @@ curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
 curl --fail-with-body --show-error --connect-timeout 5 --max-time 1800 \
   'http://127.0.0.1/v1/images/edits' \
   --form 'model=seedvr2' \
-  --form 'prompt= ' \
+  --form-string 'prompt= ' \
   --form 'image=@/实际路径/input.png;type=image/png' \
   --form 'size=512x512' \
   --form 'n=1' \
@@ -725,7 +723,7 @@ curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
 curl --fail-with-body --show-error --connect-timeout 5 --max-time 1800 \
   'http://127.0.0.1/v1/videos/sync' \
   --form 'model=seedvr2' \
-  --form 'prompt= ' \
+  --form-string 'prompt= ' \
   --form 'input_references=@/实际路径/short.mp4;type=video/mp4' \
   --form 'size=224x128' \
   --form 'num_inference_steps=1' \
@@ -1111,14 +1109,13 @@ curl --fail-with-body --show-error --connect-timeout 5 --max-time 2400 \
 旧的 `POST /v1/wevisone/predict` 仍可用，但响应头带 `Deprecation: true` 与 `Link: </v1/chat/completions>; rel="successor-version"`，下个 minor 版本删除。迁移时把 `task`/`image_url`/`query` 改写为 `wevisone_task` 与 `messages`，`max_new_tokens` 改为 `max_tokens`，其余解码参数可省略；旧的扁平响应字段 `response`、`image_size`、`objects`、`artifacts` 分别对应 `choices[0].message.content` 与 `message.pixel` 的同名字段。
 
 ### 限制与配置检查
-WeVisOne-VL-4B 整个 JSON 请求体（含图片data URL的base64）25 MiB / 1800 秒推理，冷启动另有600秒，网关等待2400秒；带 `wevisone_task` 时 `max_tokens` 上限4096、不支持流式，原图不超过4,194,304像素。SeedVR2 整个 multipart 请求 25 MiB / 1800 秒。Qwen-Image 整个请求体（包括文生图 JSON、编辑 multipart 表单）64 KiB / 1800 秒；URL 输入由后端另行下载，不能将此限制理解为可上传 64 KiB 以上的图片。PaddleOCR-VL 整个 JSON 请求体 25 MiB / 1800 秒。保留原限制：Higgs 16 KiB / 600 秒，YuE2 128 KiB / 1800 秒，MOSS 整个请求体 25 MiB / 1800 秒；H2O 标准接口和 Decisions 整个请求体 25 MiB，systemone 100 MiB / 1800 秒。为读取 model，非 systemone 请求体先缓存在内存（每请求最多 25 MiB），之后原样转发；不是流式上传。
-WeVisOne-VL-4B 整个 JSON 请求体（含图片data URL的base64）25 MiB / 1800 秒推理，冷启动另有600秒，网关等待2400秒。SeedVR2 整个 multipart 请求 25 MiB / 1800 秒。Qwen-Image 整个请求体（包括文生图 JSON、编辑 multipart 表单）64 KiB / 1800 秒；URL 输入由后端另行下载，不能将此限制理解为可上传 64 KiB 以上的图片。PaddleOCR-VL 整个 JSON 请求体 25 MiB / 1800 秒。保留原限制：Higgs 16 KiB / 600 秒，YuE2 128 KiB / 1800 秒，MOSS 整个请求体 25 MiB / 1800 秒；H2O 标准接口和 Decisions 整个请求体 25 MiB，systemone 100 MiB / 1800 秒。为读取 model，非 systemone 请求体先缓存在内存（每请求最多 25 MiB），之后原样转发；不是流式上传。
+WeVisOne-VL-4B 整个 JSON 请求体（含图片data URL的base64）25 MiB / 1800 秒推理，冷启动另有600秒，网关等待2400秒；带 `wevisone_task` 时 `max_tokens` 上限4096、不支持流式，原图不超过4,194,304像素。SeedVR2 整个 multipart 请求 25 MiB / 1800 秒。Qwen-Image 整个请求体（包括文生图 JSON、编辑 multipart 表单）64 KiB / 1800 秒；URL 输入由后端另行下载，不能将此限制理解为可上传 64 KiB 以上的图片。PaddleOCR-VL 整个 JSON 请求体 25 MiB / 1800 秒。保留原限制：Higgs 25 MiB / 600 秒，YuE2 128 KiB / 1800 秒，MOSS 整个请求体 25 MiB / 1800 秒；H2O 标准接口和 Decisions 整个请求体 25 MiB，systemone 100 MiB / 1800 秒。为读取 model，非 systemone 请求体先缓存在内存（每请求最多 25 MiB），之后原样转发；不是流式上传。
 像素端点额外限制原图不超过4,194,304像素、单图最多16个对象，仅允许 HTTPS 或 JPEG/PNG data URL；不支持 HTTP、重定向、本地路径或流式像素输出。
 
 部署配置检查：
 
 ```bash
-bash -n start.sh stop.sh */start.sh */stop.sh
+bash -n start.sh stop.sh composes/*/start.sh composes/*/stop.sh
 node --check router.mjs
 docker compose config --quiet
 docker compose -f composes/h2o-lightning-4b/docker-compose.yml config --quiet

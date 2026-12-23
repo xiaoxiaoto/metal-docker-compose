@@ -112,6 +112,12 @@ class QwenMetalAdapter:
             self.group.context(self.request_shape)
         self.busy = True
 
+    def begin_step(self, input_batch):
+        self.idle()
+        if self.group is not None:
+            raise RuntimeError("QwenImage step execution does not support ANE projection groups")
+        self.busy = True
+
     def end(self):
         self.busy = False
 

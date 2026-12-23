@@ -8,6 +8,7 @@ from types import MethodType
 
 import mlx.core as mx
 import torch
+from transformers import AutoProcessor
 
 from .pixel import decode, pixel_fusion_forward
 from .upstream.config import Qwen3VLSegConfig
@@ -20,7 +21,7 @@ class PixelWorkerExtension:
     def wevisone_initialize(self):
         if hasattr(self, "_wevisone_decoder"):
             raise RuntimeError("WeVisOne decoder already initialized")
-        for package, expected in (("vllm", "0.32.0+cpu"), ("vllm-metal", "0.32.0"), ("mlx-vlm", "0.7.6")):
+        for package, expected in (("vllm", "0.34.0+cpu"), ("vllm-metal", "0.34.0"), ("mlx-vlm", "0.7.11")):
             if version(package) != expected:
                 raise RuntimeError(f"unsupported {package} version: {version(package)}")
         if not torch.backends.mps.is_available() or not mx.metal.is_available():
@@ -37,7 +38,11 @@ class PixelWorkerExtension:
         if os.environ.get("METAL_QUANTIZATION", "off") != "off" or os.environ.get("METAL_MODEL_OPTIMIZERS", "").strip():
             raise RuntimeError("Metal model optimizers are unsupported for pixel capture")
         model = self.model_runner.model
-        processor = self.model_runner.tokenizer
+        processor = getattr(self.model_runner, "tokenizer", None)
+        if processor is None:
+            processor = AutoProcessor.from_pretrained(
+                self.model_config.model, trust_remote_code=False, local_files_only=True
+            )
         config = model.config
         vision = config.vision_config
         text = config.text_config
@@ -72,6 +77,7 @@ class PixelWorkerExtension:
         decoder.pixel_fusion.forward = MethodType(pixel_fusion_forward, decoder.pixel_fusion)
         decoder.to(device="mps", dtype=torch.float32).eval()
         torch.mps.synchronize()
+        self._wevisone_processor = processor
         self._wevisone_obj_id = obj_id
         self._wevisone_cnn_size = int(cfg.cnn_image_size)
         self._wevisone_decoder = decoder
@@ -80,5 +86,5 @@ class PixelWorkerExtension:
     def wevisone_decode(self, payload):
         if not hasattr(self, "_wevisone_decoder"):
             raise RuntimeError("WeVisOne decoder was not initialized")
-        return decode(self._wevisone_decoder, self.model_runner.model, self.model_runner.tokenizer,
+        return decode(self._wevisone_decoder, self.model_runner.model, self._wevisone_processor,
                       self._wevisone_obj_id, self._wevisone_cnn_size, payload)

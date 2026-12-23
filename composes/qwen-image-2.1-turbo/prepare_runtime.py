@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 BACKEND_SOURCE = ROOT.parents[2] / "vllm-omni-metal"
 QWEN_EXTENSIONS = ROOT.parents[1] / "extensions" / "vllm_omni" / "qwen_image_2_1_turbo"
-OMNI_COMMIT = "9534efe802ef79ce52af31847fb144f63d259e90"
+OMNI_COMMIT = "06a28821a7f72bdb436c3df656b10f67fded0846"
 
 
 def backend_manifest():
@@ -211,6 +211,8 @@ def prepare(with_aot_kernels=False):
             shutil.copyfile(
                 QWEN_EXTENSIONS / "prepare_quantization.py", adapter.with_name("prepare_quantization.py")
             )
+            omni_version = distribution("vllm-omni").version
+            local_sep = "." if "+" in omni_version else "+cpu."
             wheels = checkout / "dist"
             run(
                 "uv",
@@ -225,7 +227,7 @@ def prepare(with_aot_kernels=False):
                 env=dict(
                     os.environ,
                     VLLM_OMNI_TARGET_DEVICE="cpu",
-                    VLLM_OMNI_VERSION_OVERRIDE="0.32.0.dev0+cpu.qwenmetal1",
+                    VLLM_OMNI_VERSION_OVERRIDE=f"{omni_version}{local_sep}qwenmetal1",
                 ),
             )
             (wheel,) = wheels.glob("vllm_omni-*.whl")

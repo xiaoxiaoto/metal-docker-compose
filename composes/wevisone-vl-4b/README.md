@@ -24,7 +24,7 @@
 
 官方主权重大小为 **9,661,250,408 bytes（约9.66 GB / 9.00 GiB）**，共 `4,830,581,248` 个 BF16 参数，SHA256：`002c3ac0783af7c86dc28b282c84dd4bcd0c29dcb3b5e0d584492fe3212acb4a`。tokenizer 另约11.6 MB；`mask_decoder.pt` 为 **38,534,741 bytes**，SHA256：`8528460481bd09d0780c53559b08194c7abbd29dff0d51783b619158acbe7b46`。每次准备流式读取权重核对摘要，需预留读盘时间；磁盘大小不等于含特征重算与像素解码的运行峰值。主模型强制 `--load-format safetensors`，sidecar 严格加载官方 decoder state。
 
-官方 `config.json` 使用 transformers 5.x 的 `text_config.rope_parameters` 与 `vision_config.model_type=qwen3_vl_vision`，mlx_vlm 0.7.6 使用旧式 `rope_theta` / `rope_scaling` 和 `qwen3_vl`。准备器生成只读运行时视图 `~/Library/Application Support/wevisone-vl-4b/model/`：`config.json` 从官方配置派生，只改字段名/类型标签，其余七个文件符号链接到已校验缓存；官方缓存与摘要不变。plist 指向该视图，每次准备原子重建。
+官方 `config.json` 使用 transformers 5.x 的 `text_config.rope_parameters` 与 `vision_config.model_type=qwen3_vl_vision`，当前 mlx_vlm 0.7.11 仍兼容旧式 `rope_theta` / `rope_scaling` 和 `qwen3_vl` 视图。准备器生成只读运行时视图 `~/Library/Application Support/wevisone-vl-4b/model/`：`config.json` 从官方配置派生，只改字段名/类型标签，其余七个文件符号链接到已校验缓存；官方缓存与摘要不变。plist 指向该视图，每次准备原子重建。
 
 ## 环境、资源与公共优化
 
@@ -36,7 +36,7 @@
 
 公共优化参数仍采用统一 `METAL_*` 合同，但当前像素插件只接受默认空 provider、量化 `off`，明确拒绝 dynamic quantization、ANE、streaming、LoRA、speculative 和多 worker；没有兼容别名、静默覆盖或 CPU fallback。生命周期的 dynamic 仅指按需加载，不是量化。
 
-私有源码集中在 `extensions/vllm/wevisone_vl/`，wheel 映射为 `wevisone_vl_metal`，通过 `vllm.endpoint_plugins` 及 `--worker-extension-cls` 接入。overlay 位于 `~/.local/share/local-model-backend/overlays/wevisone-vl-4b/<指纹>/`，校验固定共享来源、依赖版本、wheel / 安装文件 / RECORD、entry point 与 `pip check` 后才发布；当前兼容组为 vLLM `0.32.0+cpu`、vLLM Metal `0.32.0`、mlx-vlm `0.7.6`。源码或共享环境身份变化须重建并重新验收，不能修改已安装 site-packages 或放宽版本门禁。
+私有源码集中在 `extensions/vllm/wevisone_vl/`，wheel 映射为 `wevisone_vl_metal`，通过 `vllm.endpoint_plugins` 及 `--worker-extension-cls` 接入。overlay 位于 `~/.local/share/local-model-backend/overlays/wevisone-vl-4b/<指纹>/`，校验固定共享来源、依赖版本、wheel / 安装文件 / RECORD、entry point 与 `pip check` 后才发布；当前兼容组为 vLLM `0.34.0+cpu`、vLLM Metal `0.34.0`、mlx-vlm `0.7.11`。源码或共享环境身份变化须重建并重新验收，不能修改已安装 site-packages 或放宽版本门禁。
 
 特征重算由同一 Metal worker 的 collective RPC 同步执行，不进入 paged-attention 上下文，结束恢复临时 vision merger 捕获器；MLX / MPS 通过共享 bridge 传递数组。像素解码器保持官方结构与 FP32，只对该实例的非整除 adaptive pooling 使用同一 floor/ceil 分箱的 MPS 实现，不全局 monkeypatch，不回退 CPU。像素请求取消后等待 worker RPC 清理再释放串行锁，模型随原 launchctl 生命周期整体卸载。
 

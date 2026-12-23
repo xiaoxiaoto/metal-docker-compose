@@ -92,7 +92,7 @@ test -x "$python" && test -x "$cli" || { echo "YuE2 私有环境安装不完整�
 "$python" -I -m vllm_omni_metal.ane.build --help >/dev/null
 "$python" ../../common_env/check_versions.py --omni
 # Exercise real MPS sampling/NAR/VAE before downloading large weights.
-METAL_MODEL_OPTIMIZERS= METAL_QUANTIZATION=off METAL_QUANTIZATION_PROFILE= METAL_ANE_PROFILE= METAL_STREAMING_PROFILE= VLLM_OMNI_METAL_ANE=off VLLM_PLUGINS=metal,vllm_omni_register_models "$python" -I check_metal.py
+METAL_MODEL_OPTIMIZERS= METAL_QUANTIZATION=off METAL_QUANTIZATION_PROFILE= METAL_ANE_PROFILE= METAL_STREAMING_PROFILE= VLLM_OMNI_METAL_ANE=off VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models "$python" -I check_metal.py
 "$python" -I prepare.py > "$workdir/model"
 {
   IFS= read -r model_name
@@ -143,7 +143,7 @@ config = {
         'PATH': f'{Path(cli).parent}:/usr/bin:/bin:/usr/sbin:/sbin',
         'PYTHONUNBUFFERED': '1', 'OMP_NUM_THREADS': '2',
         'VLLM_WORKER_MULTIPROC_METHOD': 'spawn',
-        'VLLM_PLUGINS': 'metal,vllm_omni_register_models',
+        'VLLM_PLUGINS': 'metal,omni_metal,vllm_omni_register_models',
         'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
         'YUE2_VAE': vae,
         'VLLM_OMNI_METAL_ANE': 'off',

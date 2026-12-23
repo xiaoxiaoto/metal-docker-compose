@@ -42,10 +42,10 @@ UPSTREAM = {
     "msda.py": (6161, "46ef2b5e24396a2ae052892504a247cefa059a7dbc5a5632f2b602173fc1c608"),
 }
 PINS = {
-    "vllm": "0.32.0+cpu", "vllm-metal": "0.32.0",
-    "vllm-metal-extensions": "0.1.0", "mlx": "0.32.2", "mlx-metal": "0.32.2",
-    "mlx-vlm": "0.7.6", "mlx-lm": "0.32.0", "torch": "2.13.0",
-    "torchvision": "0.28.0", "transformers": "5.19.0",
+    "vllm": "0.34.0+cpu", "vllm-metal": "0.34.0",
+    "vllm-metal-extensions": "0.34.0", "mlx": "0.32.4", "mlx-metal": "0.32.4",
+    "mlx-vlm": "0.7.11", "mlx-lm": "0.32.3.dev12+g4cfc64784", "torch": "2.14.0",
+    "torchvision": "0.29.2", "transformers": "5.19.0",
     "numpy": "2.3.5", "pillow": "13.0.0", "safetensors": "0.8.0",
 }
 OVERLAYS = Path.home() / ".local/share/local-model-backend/overlays/wevisone-vl-4b"
@@ -184,10 +184,10 @@ def base_identity():
     with (PROJECT / "pyproject.toml").open("rb") as file:
         sources = tomllib.load(file)["tool"]["uv"]["sources"]
     require(sources["vllm"] == {
-        "url": "https://github.com/vllm-project/vllm/archive/5df63a7203cdb9328d824a27b682e77c7b9928be.tar.gz"
+        "url": "https://github.com/vllm-project/vllm/archive/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.tar.gz"
     } and sources["vllm-metal"] == {
         "git": "https://github.com/vllm-project/vllm-metal.git",
-        "rev": "6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d"
+        "rev": "d1447c4a539b86166ae85293d269fbdfada47753"
     }, "私有插件尚未支持此 vLLM / Metal 固定源码组合")
     verifier = runpy.run_path(str(PROJECT / "common_env/prepare_optimizations.py"))
     packages = {}
@@ -211,8 +211,13 @@ def base_identity():
     direct = packages["mlx-lm"]["direct_url"]
     require(direct.get("url", "").removesuffix(".git") == "https://github.com/ml-explore/mlx-lm"
             and direct.get("vcs_info", {}).get("commit_id")
-            == "9e6acca691e64d6d8bb808c328fcdea459099cca",
+            == "4cfc6478473b0668ede3eb0cc93f2a9181a15052",
             "mlx-lm 必须来自已锁定的官方源码 commit")
+    direct = packages["mlx-vlm"]["direct_url"]
+    require(direct.get("url", "").removesuffix(".git") == "https://github.com/Blaizzy/mlx-vlm"
+            and direct.get("vcs_info", {}).get("commit_id")
+            == "b7bec926d061b6fd8935b244eb3e76435aa04514",
+            "mlx-vlm 必须来自已锁定的官方源码 commit")
     for name in ("vllm-metal", "vllm-metal-extensions"):
         verifier["verify_patched_package"](name)
     for name in ("vllm", "mlx-vlm", "mlx-lm"):

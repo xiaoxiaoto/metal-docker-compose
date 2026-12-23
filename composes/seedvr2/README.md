@@ -13,14 +13,14 @@
 - 保留作者缓存路径 `~/.cache/modelscope/hub/models/Comfy-Org/SeedVR2`。完整缓存流式复核 SHA256 后复用；大小正确但校验失败的文件直接报错，不静默覆盖。下载前要求完整权重加 5 GiB 可用磁盘，不自动删除缓存。
 - 不执行缓存 Python、不反序列化 pickle、不加载真实张量。检查路径边界、safetensors header、dtype、shape、offset、精确文件大小和固定发布哈希。`model_index.json` 原子创建为 `{"_class_name":"SeedVR2Pipeline","seedvr2_variant":"7b-comfy-fp16"}`；既有内容不同则拒绝，不覆盖用户配置。
 - 模型专属适配仅在私有 Omni overlay wheel；不修改共享已安装包、不覆盖 registry、不修改相邻 `vllm-omni-metal`，没有独立 HTTP adapter。
-- 适配核对官方 SeedVR 源码 commit `e4de8c24441a67e1b7df56abea10645059bb1185`（`configs_7b/main.yaml`），Omni 基线为实际 0.32 源码 `9534efe802ef79ce52af31847fb144f63d259e90`，私有 wheel 版本为 `0.32.0.dev0+cpu.seedvr2mps2`。7B 保留末层 text 分支，使用带 bias 的 GELU(tanh) MLP、仅视频 pixel RoPE，没有输出 RMSNorm/OutAda；不能把未适配的 3B base 当成 7B pipeline。
-- 参考 [Omni SeedVR2 文档](https://github.com/vllm-project/vllm-omni/blob/9534efe802ef79ce52af31847fb144f63d259e90/docs/models/seedvr2.md)和[官方 7B 配置](https://github.com/ByteDance-Seed/SeedVR/blob/e4de8c24441a67e1b7df56abea10645059bb1185/configs_7b/main.yaml)。Omni 基线仅有 3B，本目录私有补丁扩展 7B。**私有准备器要求 Omni `9534efe802ef79ce52af31847fb144f63d259e90`，与共享锁定的 `9842ebc17cf1d9c6b440ecb6a79039162f68a1dd` 不匹配，当前启动和校准受阻**；须先适配固定共享来源，不得绕过门禁或用未打补丁的 base CLI 启动 7B。
+- 适配核对官方 SeedVR 源码 commit `e4de8c24441a67e1b7df56abea10645059bb1185`（`configs_7b/main.yaml`），Omni 基线为 `0.34.0` 源码 `06a28821a7f72bdb436c3df656b10f67fded0846`，私有 wheel 版本为 `0.34.0+cpu.seedvr2mps2`。7B 保留末层 text 分支，使用带 bias 的 GELU(tanh) MLP、仅视频 pixel RoPE，没有输出 RMSNorm/OutAda；不能把未适配的 3B base 当成 7B pipeline。
+- 参考 [Omni SeedVR2 文档](https://github.com/vllm-project/vllm-omni/blob/06a28821a7f72bdb436c3df656b10f67fded0846/docs/models/seedvr2.md)和[官方 7B 配置](https://github.com/ByteDance-Seed/SeedVR/blob/e4de8c24441a67e1b7df56abea10645059bb1185/configs_7b/main.yaml)。Omni 基线仅有 3B，本目录私有补丁扩展 7B 并为 `SeedVR2Pipeline` 补齐图片输出元数据；禁止绕过门禁或用未打补丁的 base CLI 启动 7B。
 
 ## 环境、启动和停止
 
-需要 Apple Silicon macOS 15+、MPS、Python 3.11+（根控制脚本与启动引导）、ModelScope CLI，以及根目录共享后端/总代理要求的工具。共享运行时由 uv 托管，要求 Python `>=3.12,<3.13`；共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，以 `uv sync --locked` 非 editable 安装：vLLM/Metal `0.32.0`，Omni 固定 `9842ebc17cf1d9c6b440ecb6a79039162f68a1dd`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `5774df7d720b3a8c6d32035729b42c31e480f346`。共享准备不依赖相邻源码，保留官方联网预检但不随 main 自动升级，MPS 与 `pip check` 等验证通过后才激活；模型私有 overlay 的源码与基线门禁流程不变，详见[根目录合同](../../README.md)。实际执行以下根入口命令会在缺少 plist 时准备软件和权重，模型仍等待首次推理才加载；仅阅读代码无需执行。
+需要 Apple Silicon macOS 15+、MPS、Python 3.11+（根控制脚本与启动引导）、ModelScope CLI，以及根目录共享后端/总代理要求的工具。共享运行时由 uv 托管，要求 Python `>=3.12,<3.13`；共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，以 `uv sync --locked` 非 editable 安装：vLLM/Metal/Omni/Omni Metal `0.34.0`，Omni 固定 `06a28821a7f72bdb436c3df656b10f67fded0846`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `39d991905270d58ce92cb6bf2c5316151591268a`。共享准备不依赖相邻源码，保留官方联网预检但不随 main 自动升级，MPS 与 `pip check` 等验证通过后才激活；模型私有 overlay 的源码与基线门禁流程不变，详见[根目录合同](../../README.md)。实际执行以下根入口命令会在缺少 plist 时准备软件和权重，模型仍等待首次推理才加载；仅阅读代码无需执行。
 
-vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `5df63a7203cdb9328d824a27b682e77c7b9928be` 与 `vllm-project/vllm-metal` 的 `6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d`（v0.32.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
+vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` 与 `vllm-project/vllm-metal` 的 `d1447c4a539b86166ae85293d269fbdfada47753`（v0.34.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
 
 ```bash
 # 首次更新代理路由：会中断在途请求，先确认可重载
@@ -120,7 +120,7 @@ open /tmp/seedvr2-test.mp4
 ## DynamicEngine：真实批准后才开启
 
 `seedvr2mps2` 私有 wheel 将 `extensions/vllm_omni/seedvr2/` 中的 `quantization.py`、`joint.py`、安全权重清单和完整图校准器一同打包；准备器来源指纹和 `.ready` 检查绑定各文件 SHA256。只在实际 `load_weights` 完成后替换选中投影，不修改已安装上游，不注册第二套模型；请求阶段不读 profile、不校准、不编译、不构造权重。
-私有源码固定为实际0.32官方提交 `9534efe802ef79ce52af31847fb144f63d259e90`；准备器从相邻后端 checkout 的干净副本构建非 editable 后端 wheel，只安装到本模型私有 overlay。指纹覆盖 `pyproject.toml`、完整 Python/native 资源、README 和许可证；ready 校验私有导入路径、随包文件哈希、许可证及安装 RECORD。共享 base/current 不被修改；`.pth` 只复用基础依赖，不冒充完整依赖重装。
+私有源码固定为 `0.34.0` 官方提交 `06a28821a7f72bdb436c3df656b10f67fded0846`；准备器从相邻后端 checkout 的干净副本构建非 editable 后端 wheel，只安装到本模型私有 overlay。指纹覆盖 `pyproject.toml`、完整 Python/native 资源、README 和许可证；ready 校验私有导入路径、随包文件哈希、许可证及安装 RECORD。共享 base/current 不被修改；`.pth` 只复用基础依赖，不冒充完整依赖重装。
 安装/ready校验使用选定Python `-I` 并导入通用 `quantization.capture`、
 `adapter`、`runtime`。源FP16/BF16保持dtype，通用FP32只identity；
 这些安装检查不替代本模型真实7B整图质量与速度门禁，不自动启用或发布。
@@ -134,7 +134,7 @@ open /tmp/seedvr2-test.mp4
 
 ### 准备和完整校准命令
 
-以下命令串行执行；会构建私有 wheel / 加载真实 7B，但不启停服务、不下载模型、不调用共享 prepare/update。须使用来源兼容的共享基础环境；当前固定来源不匹配，须先解决上述阻塞。
+以下命令串行执行；会构建私有 wheel / 加载真实 7B，但不启停服务、不下载模型、不调用共享 prepare/update。须使用来源兼容的共享基础环境。
 
 ```bash
 # 从项目根目录执行；只构建本模型拥有的私有 overlay。

@@ -179,18 +179,27 @@ def checkout_source(name, target):
     source = sources()[name]
     repository, commit = source["git"], source["rev"]
     checkout = PROJECT.parent / name
+    used_local = False
     if checkout.is_dir():
         origin = subprocess.check_output(
             ["git", "-C", str(checkout), "remote", "get-url", "origin"], text=True, timeout=10,
         ).strip().removesuffix("/").removesuffix(".git")
         if origin != repository.removesuffix("/").removesuffix(".git"):
             raise ValueError(f"相邻源码不是已确认来源：{name}")
-        archive = subprocess.check_output(
-            ["git", "-C", str(checkout), "archive", commit], timeout=60,
-        )
-        with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
-            stream.extractall(target, filter="data")
-    else:
+        has_commit = subprocess.run(
+            ["git", "-C", str(checkout), "cat-file", "-e", f"{commit}^{{tree}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        ).returncode == 0
+        if has_commit:
+            archive = subprocess.check_output(
+                ["git", "-C", str(checkout), "archive", commit], timeout=60,
+            )
+            with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
+                stream.extractall(target, filter="data")
+            used_local = True
+    if not used_local:
         run("git", "init", "-q", str(target))
         run("git", "-C", str(target), "fetch", "-q", "--depth", "1", repository, commit)
         run("git", "-C", str(target), "checkout", "-q", "--detach", "FETCH_HEAD")

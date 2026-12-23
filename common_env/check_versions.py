@@ -21,7 +21,8 @@ def expected_versions():
     sources = config["tool"]["uv"]["sources"]
     expected = {}
     for dependency in config["project"]["dependencies"]:
-        name, separator, version_pin = dependency.partition("==")
+        raw_name, separator, version_pin = dependency.partition("==")
+        name = raw_name.split("[", 1)[0].strip()
         if name in sources:
             if not separator or not version_pin:
                 raise ValueError(f"共享后端直接依赖必须固定版本：{dependency}")

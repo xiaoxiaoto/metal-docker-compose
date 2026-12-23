@@ -66,7 +66,7 @@ def main():
     artifacts = [build.build(), *build.build_metallibs(), build.build_mps()]
     artifacts += [build.mlx_version_path(), build.mps_version_path()]
     for artifact in tuple(artifacts):
-        for suffix in (".sha256", ".toolchain"):
+        for suffix in (".sha256", ".toolchain", ".build-config"):
             sidecar = artifact.with_suffix(artifact.suffix + suffix)
             if sidecar.is_file():
                 artifacts.append(sidecar)

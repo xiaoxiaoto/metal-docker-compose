@@ -103,7 +103,7 @@ config = {
         'PATH': f'{Path(cli).parent}:/usr/bin:/bin:/usr/sbin:/sbin',
         'PYTHONUNBUFFERED': '1', 'OMP_NUM_THREADS': '2',
         'VLLM_WORKER_MULTIPROC_METHOD': 'spawn',
-        'VLLM_PLUGINS': 'metal,vllm_omni_register_models',
+        'VLLM_PLUGINS': 'metal,omni_metal,vllm_omni_register_models',
         'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
         'PYTORCH_ENABLE_MPS_FALLBACK': '0',
         **optimization,

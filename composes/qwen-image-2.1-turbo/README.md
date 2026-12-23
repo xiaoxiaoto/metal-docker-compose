@@ -13,9 +13,9 @@ Apple Silicon 上运行上游原生 **QwenImage21Pipeline**，复用共享隔离
 
 ## 环境与资源
 
-Apple Silicon、macOS 15+、Python 3.11+（根控制脚本与启动引导）、ModelScope CLI。网关另需 Docker Desktop。共享运行时由 uv 托管，要求 Python `>=3.12,<3.13`；共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，以 `uv sync --locked` 非 editable 安装：vLLM/Metal `0.32.0`，Omni 固定 `9842ebc17cf1d9c6b440ecb6a79039162f68a1dd`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `5774df7d720b3a8c6d32035729b42c31e480f346`。共享准备不依赖相邻源码；保留官方联网预检，不随 main 自动升级，MPS 与 `pip check` 等验证通过后才激活，详见[根目录合同](../../README.md)。`prepare_runtime.py` 在 Qwen 拥有的私有 overlay 内仍分别安装当前相邻后端和打补丁 Omni 的非 editable wheel，私有 Omni 使用 `0.32.0.dev0+cpu.qwenmetal1`，保留自身来源兼容门禁。基础环境缺 diffusion／DynamicEngine API 时也不调用根准备器升级 current；不修改共享安装或其他模型环境。
+Apple Silicon、macOS 15+、Python 3.11+（根控制脚本与启动引导）、ModelScope CLI。网关另需 Docker Desktop。共享运行时由 uv 托管，要求 Python `>=3.12,<3.13`；共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，以 `uv sync --locked` 非 editable 安装：vLLM/Metal/Omni/Omni Metal `0.34.0`，Omni 固定 `06a28821a7f72bdb436c3df656b10f67fded0846`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `39d991905270d58ce92cb6bf2c5316151591268a`。共享准备不依赖相邻源码；保留官方联网预检，不随 main 自动升级，MPS 与 `pip check` 等验证通过后才激活，详见[根目录合同](../../README.md)。`prepare_runtime.py` 在 Qwen 拥有的私有 overlay 内仍分别安装当前相邻后端和打补丁 Omni 的非 editable wheel，私有 Omni 使用 `0.34.0+cpu.qwenmetal1`，保留自身来源兼容门禁。基础环境缺 diffusion／DynamicEngine API 时也不调用根准备器升级 current；不修改共享安装或其他模型环境。
 
-vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `5df63a7203cdb9328d824a27b682e77c7b9928be` 与 `vllm-project/vllm-metal` 的 `6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d`（v0.32.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
+vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` 与 `vllm-project/vllm-metal` 的 `d1447c4a539b86166ae85293d269fbdfada47753`（v0.34.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
 
 模型卡的 Diffusers 直接运行示例要求开发版 Diffusers 与 Transformers ≥5.17；本部署走 **Omni 的原生实现**，不是 `diffusion_load_format=diffusers`，不能为了照搬该示例逐包升级共享依赖。原生组件能导入、小算子通过都不等于真实权重能完成生成。
 
@@ -133,7 +133,7 @@ overlay 指纹和 `.ready` 同步校验。离线 CLI 也从该包路径运行。
 安装/ready校验用选定Python `-I` 导入共享 `quantization.capture`、`adapter`、
 `runtime`，递归后端源码指纹覆盖新模块；通用入口接通不是任意Omni模型已移植的证明。
 
-当前私有补丁和准备器要求官方 Omni 提交 `9534efe802ef79ce52af31847fb144f63d259e90`，而共享锁文件固定的是 `9842ebc17cf1d9c6b440ecb6a79039162f68a1dd`。**两者不匹配，当前共享环境会被私有准备器拒绝，启动及校准因此受阻**；须先针对固定共享来源完成适配，不得绕过来源门禁或擅自升级共享依赖。固定版本的 pipeline 还支持独立的 step execution 路径，而现有补丁只在 `forward` 包围请求生命周期；在确认该路径的适配器生命周期和完整推理语义之前，不能仅替换 commit 声称兼容。公共合同未实现 Qwen 的 ANE 或联合模式。
+当前私有补丁和准备器固定官方 Omni `0.34.0` 提交 `06a28821a7f72bdb436c3df656b10f67fded0846`，同时覆盖 `forward` 与独立 `denoise_step` 路径的适配器生命周期，并在 `self.attn` 与 `self.prefix_attn` 仅对 NPU 启用 `impl_overrides`。不得绕过来源门禁或擅自升级共享依赖；公共合同未实现 Qwen 的 ANE 或联合模式。
 
 公共优化默认关闭，`METAL_MODEL_OPTIMIZERS` 显式选择 `gpu_ops` 或
 `dynamic_quantization`（逗号分隔）；量化仅接受 `METAL_QUANTIZATION=off|dynamic`，
@@ -167,7 +167,7 @@ linear/engine 源码、上游、原生采样和 GPU 路由；实际消费完整�
 
 ### 真实整图离线批准
 
-使用来源兼容的共享基础环境，不调用共享 `common_env/prepare_backend.py` 或升级 current；目前固定来源不匹配，须先解决上述阻塞。
+使用来源兼容的共享基础环境，不调用共享 `common_env/prepare_backend.py` 或升级 current。
 
 ```bash
 cd composes/qwen-image-2.1-turbo

@@ -219,7 +219,7 @@ def worker(args):
         validate_profile,
     )
 
-    if importlib.metadata.version("vllm-omni") != "0.32.0.dev0+cpu.seedvr2mps2":
+    if importlib.metadata.version("vllm-omni") != "0.34.0+cpu.seedvr2mps2":
         raise ValueError("必须使用本目录准备的 seedvr2mps2 私有非 editable wheel")
     root = Path(sys.prefix).resolve()
     if not Path(adapter.__file__).resolve().is_relative_to(root) or not (root / ".ready").is_file():
@@ -671,7 +671,7 @@ def main():
         TRANSFORMERS_OFFLINE="1",
         PYTORCH_ENABLE_MPS_FALLBACK="0",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
-        VLLM_PLUGINS="metal,vllm_omni_register_models",
+        VLLM_PLUGINS="metal,omni_metal,vllm_omni_register_models",
     )
     command = [sys.executable, "-I", str(Path(__file__).resolve()), *sys.argv[1:], "--worker"]
     history = [initial]

@@ -309,6 +309,8 @@ def prepare():
             )
             run("git", "-C", temporary, "checkout", "-q", "--detach", "FETCH_HEAD")
             package_private(checkout)
+            omni_version = distribution("vllm-omni").version
+            local_sep = "." if "+" in omni_version else "+cpu."
             run(
                 str(python),
                 "-I",
@@ -321,7 +323,9 @@ def prepare():
                 env=dict(
                     os.environ,
                     VLLM_OMNI_TARGET_DEVICE="cpu",
-                    VLLM_OMNI_VERSION_OVERRIDE="0.32.0.dev0+cpu.higgsdynamicv2.higgsjointv1",
+                    VLLM_OMNI_VERSION_OVERRIDE=(
+                        f"{omni_version}{local_sep}higgsdynamicv2.higgsjointv1"
+                    ),
                 ),
             )
     run(str(python), "-I", "-m", "pip", "check")

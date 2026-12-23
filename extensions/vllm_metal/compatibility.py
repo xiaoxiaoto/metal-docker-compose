@@ -8,7 +8,7 @@ COMPATIBLE_SOURCES = {
     },
     "vllm-omni-metal": {
         "git": "https://github.com/xiaoxiaoto/vllm-omni-metal.git",
-        "rev": "7a99c646c572ab0fb799e72ae9c41ccd75854590",
+        "rev": "39d991905270d58ce92cb6bf2c5316151591268a",
     },
 }
 

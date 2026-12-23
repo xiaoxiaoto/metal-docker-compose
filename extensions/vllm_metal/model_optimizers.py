@@ -61,6 +61,18 @@ def apply_model_optimizers(
     resolved = []
     for name in selected:
         matches = [provider for provider in available if provider.name == name]
+        if len(matches) > 1:
+            preferred = [
+                provider for provider in matches
+                if provider.dist and provider.dist.name == "vllm-metal-extensions"
+            ]
+            other_dists = {
+                provider.dist.name if provider.dist else None
+                for provider in matches
+                if provider not in preferred
+            }
+            if len(preferred) == 1 and other_dists == {"vllm-omni-metal"}:
+                matches = preferred
         if len(matches) != 1:
             raise ValueError(
                 f"model optimizer {name!r} requires exactly one installed provider; "

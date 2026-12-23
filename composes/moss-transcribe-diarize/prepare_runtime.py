@@ -21,7 +21,7 @@ def prepare():
     if versions["vllm"].split("+")[0] != versions["vllm-metal"]:
         raise ValueError("vLLM and vLLM Metal versions must match")
     # The extension touches private STT hooks; do not silently adopt a different contract.
-    if versions["vllm-metal"] != "0.31.0" or versions["mlx-audio"] not in ("0.5.8", "0.5.9"):
+    if versions["vllm-metal"] != "0.34.0" or versions["mlx-audio"] != "0.6.10":
         raise ValueError(f"未经验证的依赖组合：{versions}；需要重新验证适配器，不能盲目升级")
     base = Path(sysconfig.get_path("purelib")).resolve()
     fingerprint = hashlib.sha256(

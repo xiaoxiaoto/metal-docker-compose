@@ -219,9 +219,22 @@ def main():
     available = entry_points(group="vllm_metal.model_optimizers")
     for name, implementation in expected_providers.items():
         matches = [entry for entry in available if entry.name == name]
-        require(len(matches) == 1 and matches[0].value == implementation,
-                f"缺少唯一共享优化 provider：{name}")
-        require(callable(matches[0].load()), f"共享优化 provider 不可调用：{name}")
+        preferred = [
+            entry for entry in matches
+            if entry.dist and entry.dist.name == "vllm-metal-extensions"
+        ]
+        other_dists = {
+            entry.dist.name if entry.dist else None
+            for entry in matches
+            if entry not in preferred
+        }
+        require(
+            len(preferred) == 1
+            and preferred[0].value == implementation
+            and other_dists <= {"vllm-omni-metal"},
+            f"缺少唯一共享优化 provider：{name}",
+        )
+        require(callable(preferred[0].load()), f"共享优化 provider 不可调用：{name}")
 
     from vllm_omni_metal.platform import MetalOmniPlatform
 
@@ -261,7 +274,7 @@ def main():
     require(torch.Generator(device="mps") is not None, "无法创建 MPS Generator")
     require(
         any(
-            entry.name == "metal" and entry.value == "vllm_omni_metal:register_platform"
+            entry.name == "omni_metal" and entry.value == "vllm_omni_metal:register_platform"
             for entry in entry_points(group="vllm_omni.platform_plugins")
         ),
         "缺少 Omni Metal 平台 entrypoint",

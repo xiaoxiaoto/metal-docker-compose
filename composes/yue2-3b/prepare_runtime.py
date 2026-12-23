@@ -187,10 +187,12 @@ def prepare():
             run("git", "-C", checkout, "apply", "--check", str(patch))
             run("git", "-C", checkout, "apply", str(patch))
             package_private_module(checkout)
+            omni_version = distribution("vllm-omni").version
+            local_sep = "." if "+" in omni_version else "+cpu."
             environment = dict(
                 os.environ,
                 VLLM_OMNI_TARGET_DEVICE="cpu",
-                VLLM_OMNI_VERSION_OVERRIDE="0.32.0.dev0+cpu.yue2mps2",
+                VLLM_OMNI_VERSION_OVERRIDE=f"{omni_version}{local_sep}yue2mps2",
             )
             # Install our wheel in the overlay only; never uninstall from the shared base.
             run(

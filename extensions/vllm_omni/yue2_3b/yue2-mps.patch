@@ -136,3 +136,16 @@ index dbf10bc..340d73d 100644
          ids, bad = host.tolist()
          if any(bad):
              raise RuntimeError("sampling scores are all -inf; check phase masking")
+diff --git a/vllm_omni/model_executor/models/yue2/runtime.py b/vllm_omni/model_executor/models/yue2/runtime.py
+--- a/vllm_omni/model_executor/models/yue2/runtime.py
++++ b/vllm_omni/model_executor/models/yue2/runtime.py
+@@ -94,8 +94,8 @@ class Yue2ForCausalLM(Yue2Backbone):
+                 self._synthesis.cancel_request(request_id)
+         super().on_requests_finished(finished_req_ids)
+ 
+     def _finish_request_safely(self, state, *, hit_end):
+-        if state.constants.skip_synthesis:
++        if state.constants.skip_synthesis or not torch.cuda.is_available():
+             return super()._finish_request_safely(state, hit_end=hit_end)
+         self._queue_synthesis(state)
+         self.acoustic_started.append(state.request_id)

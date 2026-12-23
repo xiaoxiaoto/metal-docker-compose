@@ -499,3 +499,19 @@ diff --git a/vllm_omni/diffusion/worker/diffusion_worker.py b/vllm_omni/diffusio
 +                from vllm_omni.diffusion.models.seedvr2.joint import close
 +                close(pipeline)
              mgr = getattr(model_runner, "kv_transfer_manager", None)
+diff --git a/vllm_omni/diffusion/model_metadata.py b/vllm_omni/diffusion/model_metadata.py
+--- a/vllm_omni/diffusion/model_metadata.py
++++ b/vllm_omni/diffusion/model_metadata.py
+@@ -69,7 +69,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
+     "Praxis1Pipeline": DiffusionModelMetadata(final_output_type="actions"),
+     "HyNomasPipeline": DiffusionModelMetadata(final_output_type="video"),
+     "HyNomasModularPipeline": DiffusionModelMetadata(final_output_type="video"),
+-    "SeedVR2Pipeline": DiffusionModelMetadata(supports_multimodal_inputs=True, final_output_type="video"),
++    "SeedVR2Pipeline": DiffusionModelMetadata(
++        supports_multimodal_inputs=True,
++        final_output_type="video",
++        additional_output_types=("image",),
++    ),
+     "Sam3Pipeline": DiffusionModelMetadata(
+         supports_multimodal_inputs=True,
+         max_multimodal_image_inputs=1,

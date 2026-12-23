@@ -12,8 +12,8 @@ Apple Silicon 本机使用 **vllm-omni + vllm-omni-metal**，执行上游原生 
 
 - Apple Silicon macOS 15+、MPS、Homebrew、Python 3.11+（根控制脚本与启动引导）、ModelScope CLI；共享运行时由 uv 托管，要求 Python `>=3.12,<3.13`。根目录总代理另需 Docker Compose。
 - `start.sh` 使用 `common_env/prepare_backend.py` 准备的统一隔离环境，再构建 Higgs 独占的正常 Omni wheel overlay。显式设置已验证的 `VLLM_BACKEND_PYTHON` 时子脚本不重复调用共享准备器；否则准备器同样先安全停止依赖模型、删除历史环境并重建。不使用独立 Homebrew HEAD 安装/升级流程。
-- 共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，通过 `uv sync --locked` 非 editable 安装：vLLM/Metal `0.32.0`，Omni 固定 `9842ebc17cf1d9c6b440ecb6a79039162f68a1dd`，Omni Metal 固定 GitHub 仓库 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `5774df7d720b3a8c6d32035729b42c31e480f346`。共享准备不依赖相邻源码；私有 overlay 的现有源码流程不变。详见[根目录合同](../../README.md)。
-- vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `5df63a7203cdb9328d824a27b682e77c7b9928be` 与 `vllm-project/vllm-metal` 的 `6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d`（v0.32.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
+- 共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，通过 `uv sync --locked` 非 editable 安装：vLLM/Metal/Omni/Omni Metal `0.34.0`，Omni 固定 `06a28821a7f72bdb436c3df656b10f67fded0846`，Omni Metal 固定 GitHub 仓库 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `39d991905270d58ce92cb6bf2c5316151591268a`。共享准备不依赖相邻源码；私有 overlay 的现有源码流程不变。详见[根目录合同](../../README.md)。
+- vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` 与 `vllm-project/vllm-metal` 的 `d1447c4a539b86166ae85293d269fbdfada47753`（v0.34.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
 - 私有准备器要求基础环境中 Omni 的 `direct_url.json` 指向官方 Git 仓库且包含完整 commit；来源或元数据不匹配时拒绝准备，不绕过检查。构建还依赖相邻 `vllm-omni-metal` 源码。
 - 新私有环境不运行 ensurepip，通过 `omni-metal-base.pth` 使用共享基础环境的 pip；仍执行原样 `pip check` 和完整 ready 校验。
 - `prepare.py` 自动扫描 `~/.cache/modelscope/hub/models/作者/模型/`，只提供完整且未量化的 `higgs_multimodal_qwen3` 缓存。唯一候选自动选择，多个候选编号选择，没有候选时输入 ModelScope 仓库名（如 `bosonai/higgs-audio-v3-tts-4b`），下载 `master` 后重新校验；完整缓存不重新下载。

@@ -10,9 +10,9 @@
 ## 原生拓扑和版本
 
 - YuE2 是单阶段 `AR（semantic tokens）→ terminal NAR flow matching → VAE`，不是 Higgs 的 Talker → Code2Wav 双阶段，不能复用其 connector 或 codec 配置。
-- 共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，使用 `uv sync --locked` 非 editable 安装：vLLM / vllm-metal `0.32.0`，Omni 固定 `9842ebc17cf1d9c6b440ecb6a79039162f68a1dd`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `5774df7d720b3a8c6d32035729b42c31e480f346`。共享准备不依赖相邻源码；官方联网预检不决定新 commit、不自动升级 main，MPS 与 `pip check` 等验证通过后才激活。每次根目录启动都重建共享环境，私有准备器仍保留自身源码流程与来源兼容门禁。不要混用历史 overlay 或桥接模块布局；详见[根目录合同](../../README.md)。
+- 共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，使用 `uv sync --locked` 非 editable 安装：vLLM / vllm-metal / Omni / Omni Metal `0.34.0`，Omni 固定 `06a28821a7f72bdb436c3df656b10f67fded0846`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `39d991905270d58ce92cb6bf2c5316151591268a`。共享准备不依赖相邻源码；官方联网预检不决定新 commit、不自动升级 main，MPS 与 `pip check` 等验证通过后才激活。每次根目录启动都重建共享环境，私有准备器仍保留自身源码流程与来源兼容门禁。不要混用历史 overlay 或桥接模块布局；详见[根目录合同](../../README.md)。
 - 私有准备器要求基础环境中 Omni 的 `direct_url.json` 指向官方 Git 仓库且包含完整 commit；来源或元数据不匹配、补丁不能应用时拒绝准备，不绕过检查。
-- vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `5df63a7203cdb9328d824a27b682e77c7b9928be` 与 `vllm-project/vllm-metal` 的 `6d6f2c37f8242f1ff1a336534adf6c2d2fe2936d`（v0.32.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
+- vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` 与 `vllm-project/vllm-metal` 的 `d1447c4a539b86166ae85293d269fbdfada47753`（v0.34.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
 - checkpoint 的架构名是 `YuE2ForCausalLM`，profile 用 `hf_overrides.architectures: [Yue2ForCausalLM]` 选择 Omni 原生类，不执行 checkpoint remote code。
 - YuE2 的实际文本 tokenizer 是本地 `qwen.tiktoken`，engine 接收 token IDs 并设置 `skip_tokenizer_init: true`。本 profile 显式用 `tokenizer: null` 覆盖上游无用的 `gpt2` 占位引用，避免 vLLM 在离线模式下仍尝试解析 GPT-2 缓存；不额外下载 GPT-2，也不关闭离线限制。
 - 同时需要未量化 `m-a-p/YuE2-3B`（AR/NAR BF16，约 7.26 GB）和标准 `m-a-p/YuE2-Vae`（FP32，约 0.53 GB）；输出目标是 **48 kHz 双声道**。默认使用 ModelScope 完整下载并保留仓库文件/缓存元数据，不安装仓库内的推理 wheel；显式选择 HF 时只下载模型必需文件。
@@ -25,10 +25,10 @@
 `../../extensions/vllm_omni/yue2_3b/yue2-mps.patch` 对固定 Omni 源码进行小范围修复，保留原生采样、NAR/VAE 算法及错误处理：
 
 1. 请求 generator 使用输入张量的设备，MPS 张量不再配 CPU generator。
-2. 只有 CUDA 使用 pinned memory / event；MPS 同步读回，仍保留上游的延迟接受 token、重算与结束语义。
+2. 只有 CUDA 使用 pinned memory / event 及异步 CUDA synthesis 队列；MPS 同步读回并走基类同步 synthesis，仍保留上游的延迟接受 token、重算与结束语义。
 3. VAE 初始化和同步解码跟随模型参数的设备，MPS 解码保持 FP32，最终音频搬回 CPU。
 
-`prepare_runtime.py` 从共享环境记录的官方 commit 构建 **YuE2 私有 Omni wheel**，安装到 `~/.local/share/local-model-backend/overlays/yue2-3b/<fingerprint>/`，版本标记为 `0.32.0.dev0+cpu.yue2mps2`。不修改共享后端已安装的 Omni 文件、通用 Metal 后端或模型 registry，不复制第二套模型实现，不模拟 CUDA、不启用 CPU fallback。
+`prepare_runtime.py` 从共享环境记录的官方 commit 构建 **YuE2 私有 Omni wheel**，安装到 `~/.local/share/local-model-backend/overlays/yue2-3b/<fingerprint>/`，版本标记为 `0.34.0+cpu.yue2mps2`。不修改共享后端已安装的 Omni 文件、通用 Metal 后端或模型 registry，不复制第二套模型实现，不模拟 CUDA、不启用 CPU fallback。
 
 私有环境覆盖 Omni；显式 `VLLM_OMNI_METAL_WHEEL=/absolute/backend.whl` 还会仅在该 overlay 安装通用后端 wheel，Torch / vLLM / vllm-metal 依赖仍通过 `.pth` 复用冻结基础环境，不修改共享后端或 `current`。指纹包含补丁、固定 commit、基础路径、Python版本、准备器及 `extensions/vllm_omni/yue2_3b/` 下全部五个私有模块、共享后端源码/native资源及所选 wheel 的路径与内容。生产私有模块通过 Omni wheel 的 `py-modules` 正常分发，不在安装后复制进 site-packages；ready 在选定 Python `-I` 下检查每个模块源码 SHA、overlay 安装归属和 RECORD、通用 `quantization.engine/linear` 导入和实际 Torch-stream launcher。已有 ready 也重新检查，失败撤销 ready。所选 wheel 路径保存为状态目录中的 `backend-wheel`；已选择但丢失时拒绝启动，不静默退回旧包。旧 overlay 保留，不在引擎启动/请求期间 JIT。
 
@@ -67,7 +67,7 @@ YuE2 私有补丁在完整 NAR 结构后接入通用 `DenseSwiGLU`。生产启�
 
 ```bash
 /实际路径/backend-python -m vllm_omni_metal.ane.build --bridge
-VLLM_PLUGINS=metal,vllm_omni_register_models /实际路径/yue2-private-python ../../extensions/vllm_omni/yue2_3b/prepare_ane.py --frames 512
+VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models /实际路径/yue2-private-python ../../extensions/vllm_omni/yue2_3b/prepare_ane.py --frames 512
 ```
 
 校准通过新的隔离 worker 完成，不访问或重启 8096/launchd，也不修改默认服务资源。`--deploy-config /path/to/profile.yaml` 可选择经过独立内存测量的资源 profile；普通ANE校准仅注入观测扩展，不改请求、拓扑、attention 或资源值，只有显式 GPU attention A/B 会切换被测路由。使用源码后端时显式传入相应 `PYTHONPATH`，私有 overlay 仍须使用 `yue2mps2` 版本。
@@ -81,11 +81,11 @@ VLLM_PLUGINS=metal,vllm_omni_register_models /实际路径/yue2-private-python .
 ANE 被拒绝后，需**另起显式命令**测量 GPU，而不是在失败流程内自动继续：
 
 ```bash
-VLLM_PLUGINS=metal,vllm_omni_register_models /实际路径/yue2-private-python ../../extensions/vllm_omni/yue2_3b/prepare_ane.py \
+VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models /实际路径/yue2-private-python ../../extensions/vllm_omni/yue2_3b/prepare_ane.py \
   --gpu-only --frames 512 --deploy-config /path/to/profile.yaml
 
 # 仅 GPU-only 合法：同 worker 比较旧 MLX bridge 与当前 Torch-stream launcher
-VLLM_PLUGINS=metal,vllm_omni_register_models /实际路径/yue2-private-python ../../extensions/vllm_omni/yue2_3b/prepare_ane.py \
+VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models /实际路径/yue2-private-python ../../extensions/vllm_omni/yue2_3b/prepare_ane.py \
   --gpu-only --attention-ab --frames 512 --deploy-config /path/to/profile.yaml
 ```
 
@@ -106,7 +106,7 @@ ready 校验检查该 API，源码／资源指纹变化触发正常的新环境�
 从通用后端 checkout 根目录执行，选择已经存在的 `yue2mps2` 私有解释器：
 
 ```bash
-PYTHONPATH="$PWD" VLLM_PLUGINS=metal,vllm_omni_register_models \
+PYTHONPATH="$PWD" VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models \
   /实际路径/yue2-private-python ../../extensions/vllm_omni/yue2_3b/prepare_quantization.py \
   --frames 512 --deploy-config /path/to/resource-profile.yaml \
   --output "$PWD/outputs/yue2-w8a16-current"
@@ -134,7 +134,7 @@ worker生命周期峰值，不是每路请求峰值；该流程不是独立冷�
 不同 NAR 独立 down 投影，并且至少各有一个 W4A16、W8A16 和保留 BF16：
 
 ```bash
-PYTHONPATH="$PWD" VLLM_PLUGINS=metal,vllm_omni_register_models \
+PYTHONPATH="$PWD" VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models \
   METAL_MODEL_OPTIMIZERS= METAL_QUANTIZATION=off /实际路径/private-python \
   ../../extensions/vllm_omni/yue2_3b/prepare_quantization.py \
   --precisions '{"nar_layers.0.mlp.down_proj":"w4a16","nar_layers.9.mlp.down_proj":"w8a16","nar_layers.18.mlp.down_proj":"bf16"}' \
@@ -179,7 +179,7 @@ ready同时导入通用 `quantization.capture`、`adapter`、`runtime` 新API，
 先用所选私有解释器进行完整真实模型离线敏感度搜索；`--output` 必须是空目录：
 
 ```bash
-PYTHONPATH=/absolute/vllm-omni-metal VLLM_PLUGINS=metal,vllm_omni_register_models \
+PYTHONPATH=/absolute/vllm-omni-metal VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models \
   METAL_MODEL_OPTIMIZERS= METAL_QUANTIZATION=off /实际路径/yue2-private-python \
   ../../extensions/vllm_omni/yue2_3b/prepare_dynamic_quantization.py --frames 512 --candidate-layers auto \
   --output /absolute/empty-dynamic-evidence
@@ -208,7 +208,7 @@ profile 原子复制到 TCC-safe 状态目录，launchd 不依赖 Documents 或 
 ```bash
 base="/绝对路径/已核对基础环境/bin/python"
 runtime="$("$base" -I prepare_runtime.py)"
-VLLM_PLUGINS=metal,vllm_omni_register_models "$runtime/bin/python" -I check_metal.py
+VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models "$runtime/bin/python" -I check_metal.py
 ```
 
 **Higgs 等大模型运行时，先由其管理者停止，释放统一内存，再启动 YuE2；本脚本不自动停止其他服务。**

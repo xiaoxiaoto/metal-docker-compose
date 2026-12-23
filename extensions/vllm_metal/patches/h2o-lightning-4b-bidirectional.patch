@@ -1,8 +1,8 @@
 diff --git a/docs/configuration.md b/docs/configuration.md
-index 71a932f..be14972 100644
+index c169ad6..7d780e7 100644
 --- a/docs/configuration.md
 +++ b/docs/configuration.md
-@@ -49,6 +49,39 @@ wins. Outputs are unaffected.
+@@ -70,6 +70,39 @@ Exporting either `PYTORCH_MPS_LOW_WATERMARK_RATIO` or
  
  The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler config so an image block stays inside one prefill step wherever the scheduler allows (the image-block rows need their whole block in the batch). A block that still ends up split falls back to causal attention for that request, with a `falling back to causal attention` warning; see [Supported Models](supported_models.md).
  
@@ -112,12 +112,12 @@ index fd5ce8e..d21bc0b 100644
 +            np.array(full_rows), np.array(_mm_prefix_rows(ctx, "full"))
 +        )
 diff --git a/tests/test_model_lifecycle.py b/tests/test_model_lifecycle.py
-index 7d68e42..8e9da11 100644
+index a8c36e1..4cd1d44 100644
 --- a/tests/test_model_lifecycle.py
 +++ b/tests/test_model_lifecycle.py
-@@ -269,6 +269,73 @@ class TestModelLifecycle:
-         if backend != "vlm":
-             detect_awq.assert_called_once_with("org/model", revision=revision)
+@@ -308,6 +308,72 @@ class TestModelLifecycle:
+         if backend not in {"vlm", "lfm3"}:
+             detect_awq.assert_called_once_with("resolved/model", revision=revision)
  
 +    @pytest.mark.parametrize("is_vlm", [False, True])
 +    @pytest.mark.parametrize("tied", [False, True])
@@ -149,8 +149,7 @@ index 7d68e42..8e9da11 100644
 +        hidden = model.model(ids)
 +        reference = hidden.astype(mx.float32) @ head.weight.astype(mx.float32).T
 +        loaded = SimpleNamespace(language_model=model) if is_vlm else model
-+        tokenizer = object()
-+        loader = Mock(return_value=(loaded, tokenizer))
++        loader = Mock(return_value=loaded)
 +        monkeypatch.setattr(
 +            model_lifecycle.AWQQuantLoader, "for_model", Mock(return_value=None)
 +        )
@@ -160,7 +159,10 @@ index 7d68e42..8e9da11 100644
 +            Mock(return_value=None),
 +        )
 +        monkeypatch.setattr(ModelLifecycle, "_load_mlx_lm_text_model", loader)
-+        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load", loader)
++        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", loader)
++        monkeypatch.setattr(
++            model_lifecycle, "mlx_vlm_model_path", Mock(return_value=Path("stub-model"))
++        )
 +        lifecycle, _ = _make_lifecycle(
 +            model_config=_runner_model_config(
 +                dtype=torch.bfloat16,
@@ -172,12 +174,9 @@ index 7d68e42..8e9da11 100644
 +            )
 +        )
 +
-+        actual_model, actual_tokenizer = lifecycle._load_generation_model(
-+            "stub-model", is_vlm
-+        )
++        actual_model = lifecycle._load_generation_model("stub-model", is_vlm)
 +
 +        assert actual_model is loaded
-+        assert actual_tokenizer is tokenizer
 +        logits = model(ids)
 +        assert logits.dtype == mx.float32
 +        assert bool(mx.allclose(logits, reference, rtol=2e-6, atol=2e-6).item())
@@ -191,7 +190,7 @@ index 7d68e42..8e9da11 100644
      ) -> None:
 diff --git a/tests/test_output_head.py b/tests/test_output_head.py
 new file mode 100644
-index 0000000..5d86bce
+index 0000000..621ec56
 --- /dev/null
 +++ b/tests/test_output_head.py
 @@ -0,0 +1,276 @@
@@ -472,13 +471,13 @@ index 0000000..5d86bce
 +    project = model.model.embed_tokens.as_linear if tied else model.lm_head
 +    _assert_fp32_close(project(hidden), expected)
 diff --git a/tests/test_platform.py b/tests/test_platform.py
-index 9099f56..d0bb2f3 100644
+index 1314e0c..a3636a7 100644
 --- a/tests/test_platform.py
 +++ b/tests/test_platform.py
-@@ -2259,3 +2259,107 @@ class TestAutoFitMaxModelLenChain:
+@@ -2748,3 +2748,107 @@ class TestAutoFitMaxModelLenChain:
  
          with pytest.raises(ValueError, match="Cannot auto-fit max_model_len"):
-             get_kv_cache_configs(vllm_config, [specs], [available])
+             get_kv_cache_configs(vllm_config, [specs], [available], groups)
 +
 +
 +@pytest.mark.parametrize("mode", ["bidirectional", "two-way", "two_way", "twoway"])
@@ -584,10 +583,10 @@ index 9099f56..d0bb2f3 100644
 +    with pytest.raises(ValueError, match="boolean"):
 +        validate_bidirectional_config(config, backend="mlx", turboquant=False)
 diff --git a/tests/v1/mm/test_paged_forward_bidi.py b/tests/v1/mm/test_paged_forward_bidi.py
-index 107e094..be24b6d 100644
+index c392490..2ff255e 100644
 --- a/tests/v1/mm/test_paged_forward_bidi.py
 +++ b/tests/v1/mm/test_paged_forward_bidi.py
-@@ -54,6 +54,8 @@ def _capture(adapter: _MmAdapter) -> dict[str, Any]:
+@@ -55,6 +55,8 @@ def _capture(adapter: _MmAdapter) -> dict[str, Any]:
          ctx = get_context()
          captured["ranges"] = ctx.segment_bidi_ranges
          captured["kinds"] = ctx.bidi_layer_kinds
@@ -596,8 +595,8 @@ index 107e094..be24b6d 100644
          return original(*args, **kwargs)
  
      adapter.call_lm = call_lm  # type: ignore[method-assign]
-@@ -396,3 +398,78 @@ class TestLifecycle:
-         )
+@@ -414,3 +416,78 @@ class TestLifecycle:
+         assert runner._mm_bidi_states["req"].first_prefill_start == 1
          runner._reconcile_request_lifecycle({"req"})
          assert "req" not in runner._mm_bidi_states
 +
@@ -676,7 +675,7 @@ index 107e094..be24b6d 100644
 +            scheduler_output=_scheduler_output(),
 +        )
 diff --git a/vllm_metal/attention/context.py b/vllm_metal/attention/context.py
-index 9e76da8..75d20ce 100644
+index 71cd43c..0ae4d48 100644
 --- a/vllm_metal/attention/context.py
 +++ b/vllm_metal/attention/context.py
 @@ -100,6 +100,13 @@ class PagedAttentionContext:
@@ -693,9 +692,9 @@ index 9e76da8..75d20ce 100644
      # Anchor the sliding window at each block's first position rather than at
      # each query row: every row of a block sees the same ``window - 1`` keys
      # before the block plus the whole block (DiffusionGemma's decoder canvas).
-@@ -156,6 +163,19 @@ class PagedAttentionContext:
-     # batches and prefill subsets are shared only by matching layers.
-     nax_tile_work: Any = None
+@@ -162,6 +169,19 @@ class PagedAttentionContext:
+     # scaled layer of this forward shares it (``impls.sdpa.llama4_query_scale``).
+     llama4_query_scales: dict[tuple[float, int], Any] = field(default_factory=dict)
  
 +    def bidirectional_ranges(
 +        self, kind: str
@@ -714,10 +713,10 @@ index 9e76da8..75d20ce 100644
  def set_context(ctx: PagedAttentionContext) -> None:
      _thread_local.paged_ctx = ctx
 diff --git a/vllm_metal/attention/impls/bidi_prefill.py b/vllm_metal/attention/impls/bidi_prefill.py
-index 002feab..9f12bc8 100644
+index ea9c6cd..ab5d2c1 100644
 --- a/vllm_metal/attention/impls/bidi_prefill.py
 +++ b/vllm_metal/attention/impls/bidi_prefill.py
-@@ -123,6 +123,7 @@ def apply_bidirectional_segments(
+@@ -108,6 +108,7 @@ def apply_bidirectional_segments(
      softcap: float,
      sinks: mx.array | None,
      turboquant: bool,
@@ -725,7 +724,7 @@ index 002feab..9f12bc8 100644
  ) -> mx.array:
      """Recompute the image-block rows of prefill segments and splice them in.
  
-@@ -143,7 +144,7 @@ def apply_bidirectional_segments(
+@@ -128,7 +129,7 @@ def apply_bidirectional_segments(
              "bidirectional image attention does not support logit softcap or "
              "attention sinks"
          )
@@ -735,10 +734,10 @@ index 002feab..9f12bc8 100644
          return out
      anchored = ctx.bidi_window_at_block_start
 diff --git a/vllm_metal/attention/impls/sdpa.py b/vllm_metal/attention/impls/sdpa.py
-index 364cd12..43760fa 100644
+index 94372f8..522684e 100644
 --- a/vllm_metal/attention/impls/sdpa.py
 +++ b/vllm_metal/attention/impls/sdpa.py
-@@ -193,14 +193,21 @@ def _kernel_metadata(
+@@ -195,14 +195,21 @@ def _kernel_metadata(
      return meta
  
  
@@ -767,7 +766,7 @@ index 364cd12..43760fa 100644
          if rows is not None:
              ctx.mm_prefix_row_count = int((rows[:, 0] >= 0).sum())
              ctx.mm_prefix_rows = mx.array(rows)
-@@ -781,23 +788,23 @@ def sdpa_forward(
+@@ -917,23 +924,23 @@ def sdpa_forward(
      # window, where the two rules agree.
      mm_prefix_ranges: mx.array | None = None
      recompute_after_kernel = False
@@ -808,7 +807,7 @@ index 364cd12..43760fa 100644
      # Only the kernel path passes the ranges, so ops that predate the keyword
      # still run the kernel for text rows and leave image rows to the recompute.
      mm_kwargs = (
-@@ -1079,6 +1086,7 @@ def sdpa_forward(
+@@ -1185,6 +1192,7 @@ def sdpa_forward(
              softcap=attn_softcap,
              sinks=sinks,
              turboquant=kv_cache.turboquant,
@@ -943,7 +942,7 @@ index 0000000..82c00c9
 +        ranges.append([(0, n)])
 +    return ranges if any(ranges) else None
 diff --git a/vllm_metal/platform.py b/vllm_metal/platform.py
-index 0c09c70..3a28b88 100644
+index e9a9a00..fc6245a 100644
 --- a/vllm_metal/platform.py
 +++ b/vllm_metal/platform.py
 @@ -112,6 +112,8 @@ class MetalPlatform(Platform):
@@ -954,8 +953,8 @@ index 0c09c70..3a28b88 100644
 +    _bidirectional_max_model_len: ClassVar[int] = 0
      # Its served canvas_length, recorded by _check_diffusion_config.
      _diffusion_canvas_length: ClassVar[int | None] = None
- 
-@@ -338,6 +340,31 @@ class MetalPlatform(Platform):
+     _serves_omni: ClassVar[bool] = False
+@@ -349,6 +351,31 @@ class MetalPlatform(Platform):
          if not isinstance(params, SamplingParams):
              return
  
@@ -984,12 +983,12 @@ index 0c09c70..3a28b88 100644
 +                str(exc), parameter="attention_mode"
 +            ) from exc
 +
-         unsupported_controls = [
-             name
-             for name, enabled in (
-@@ -553,6 +580,16 @@ class MetalPlatform(Platform):
-         parallel_config = vllm_config.parallel_config
-         model_config = vllm_config.model_config
+         if params.prompt_logprob_token_ids is not None:
+             raise VLLMValidationError(
+                 "prompt_logprob_token_ids is not supported on Metal.",
+@@ -607,6 +634,16 @@ class MetalPlatform(Platform):
+         if vllm_config.watermark_config is not None:
+             raise NotImplementedError("watermark_config is not supported on Metal.")
  
 +        from vllm_metal.attention.request_mode import validate_bidirectional_config
 +
@@ -1005,10 +1004,10 @@ index 0c09c70..3a28b88 100644
          if isinstance(add, dict) and DSPARK_DRAFT_QUANTIZATION_KEY in add:
              if add[DSPARK_DRAFT_QUANTIZATION_KEY] != DSPARK_DRAFT_QUANTIZATION_Q4:
 diff --git a/vllm_metal/v1/model_lifecycle.py b/vllm_metal/v1/model_lifecycle.py
-index 9edf4b2..eb5f4b4 100644
+index 54ac7ed..00641ab 100644
 --- a/vllm_metal/v1/model_lifecycle.py
 +++ b/vllm_metal/v1/model_lifecycle.py
-@@ -30,6 +30,7 @@ from vllm_metal.v1.mlx_lm_paths import (
+@@ -36,6 +36,7 @@ from vllm_metal.v1.mlx_lm_paths import (
  )
  from vllm_metal.v1.mm import EncoderCache
  from vllm_metal.v1.model_adapter import ModelAdapter
@@ -1016,9 +1015,9 @@ index 9edf4b2..eb5f4b4 100644
  from vllm_metal.v1.pooling.backends.decoder.factory import (
      build_decoder_pooling_backend,
  )
-@@ -421,6 +422,13 @@ class ModelLifecycle:
-                 revision=revision,
-             )
+@@ -427,6 +428,13 @@ class ModelLifecycle:
+                     model, model_name, revision, expert_cache_bytes
+                 )
  
 +        install_output_head(
 +            model,
@@ -1031,10 +1030,10 @@ index 9edf4b2..eb5f4b4 100644
              gguf_source.weights_path if gguf_source is not None else model_name
          )
 diff --git a/vllm_metal/v1/model_runner.py b/vllm_metal/v1/model_runner.py
-index 3a58126..39851e1 100644
+index 9d48b68..30d7840 100644
 --- a/vllm_metal/v1/model_runner.py
 +++ b/vllm_metal/v1/model_runner.py
-@@ -395,6 +395,12 @@ class MetalModelRunner:
+@@ -396,6 +396,12 @@ class MetalModelRunner:
          self.scheduler_config = vllm_config.scheduler_config
          self.use_async_scheduling = bool(self.scheduler_config.async_scheduling)
          self.metal_config = get_config()
@@ -1044,10 +1043,10 @@ index 3a58126..39851e1 100644
 +            vllm_config, backend=envs.VLLM_METAL_BACKEND,
 +            turboquant=self.metal_config.turboquant,
 +        )
-         # MLX-native sampling key chain (opt-in via VLLM_METAL_NATIVE_SAMPLING).
-         # Derived from the engine seed, so sampling is reproducible for a
-         # fixed request schedule; split once per sampling call. A live key is
-@@ -1162,8 +1168,17 @@ class MetalModelRunner:
+         self._native_sampling_enabled = envs.VLLM_METAL_NATIVE_SAMPLING
+         self._native_sampling_step = 0
+         self._model_adapter: ModelAdapter = DefaultModelAdapter()
+@@ -1166,8 +1172,17 @@ class MetalModelRunner:
          mx.clear_cache()
          cache_before = mx.get_cache_memory()
          dummy_tokens = mx.zeros((1, warmup_len), dtype=mx.int32)
@@ -1067,7 +1066,7 @@ index 3a58126..39851e1 100644
          retain_target_outputs = self._aux_capture is None
          if not retain_target_outputs:
              # DFlash profiles its captured target forward below.
-@@ -1479,6 +1494,12 @@ class MetalModelRunner:
+@@ -1478,6 +1493,12 @@ class MetalModelRunner:
          Stashes all state needed by ``sample_tokens`` in
          ``_execute_model_state`` (mirrors upstream's pattern).
          """
@@ -1080,7 +1079,7 @@ index 3a58126..39851e1 100644
          decode_segments = self._spec_decode_controller.build_decode_segments(
              decode_reqs,
              self._spec_decode_controller.active_spec_decode_tokens(scheduler_output),
-@@ -1586,6 +1607,8 @@ class MetalModelRunner:
+@@ -1592,6 +1613,8 @@ class MetalModelRunner:
          )
          try:
              ctx = get_context()
@@ -1091,7 +1090,7 @@ index 3a58126..39851e1 100644
                  runtime.zero_blocks(scheduler_output.new_block_ids_to_zero)
 diff --git a/vllm_metal/v1/output_head.py b/vllm_metal/v1/output_head.py
 new file mode 100644
-index 0000000..b61e8cf
+index 0000000..abd8a03
 --- /dev/null
 +++ b/vllm_metal/v1/output_head.py
 @@ -0,0 +1,211 @@
@@ -1306,19 +1305,3 @@ index 0000000..b61e8cf
 +            "logit postprocessing"
 +        ) from error
 +    setattr(owner, name, replacement)
-diff --git a/vllm_metal/v1/model_adapter.py b/vllm_metal/v1/model_adapter.py
---- a/vllm_metal/v1/model_adapter.py
-+++ b/vllm_metal/v1/model_adapter.py
-@@ -850,6 +850,12 @@
-                 "backbone; this model output does not expose hidden states."
-             )
-+        # Native wrappers may initialize cache-owned position/state metadata.
-+        # Use the same model factory when driving their backbone independently.
-+        if cache is None:
-+            make_cache = getattr(self.text_model(model), "make_cache", None)
-+            if callable(make_cache):
-+                cache = make_cache()
-         return backbone(input_ids, cache=cache)
- 
-     def _compute_target_logits(self, model: Any, hidden_states: mx.array) -> mx.array:
-         text_model = self.text_model(model)

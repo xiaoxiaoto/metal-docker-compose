@@ -20,9 +20,9 @@ ASSETS = {
     "extensions/vllm_omni/seedvr2/joint.py": "joint.py",
     "extensions/vllm_omni/seedvr2/joint_calibration.py": "joint_calibration.py",
 }
-BASE_COMMIT = "9534efe802ef79ce52af31847fb144f63d259e90"
+BASE_COMMIT = "06a28821a7f72bdb436c3df656b10f67fded0846"
 OMNI_URL = "https://github.com/vllm-project/vllm-omni.git"
-VERSION = "0.32.0.dev0+cpu.seedvr2mps2"
+VERSION = "0.34.0+cpu.seedvr2mps2"
 BACKEND_SOURCE = Path(__file__).resolve().parents[3] / "vllm-omni-metal"
 
 
@@ -113,7 +113,7 @@ def validate_runtime(runtime, provenance):
                 "assert Path(vllm_omni.__file__).resolve().is_relative_to(root), 'Omni 未从私有 overlay 加载'",
                 "package = distribution('vllm-omni')",
                 f"assert package.version == {VERSION!r}",
-                "assert Version(package.version).public == '0.32.0.dev0'",
+                "assert Version(package.version).public == '0.34.0'",
                 "assert Path(package.locate_file('')).resolve().is_relative_to(root), 'Omni 元数据未来自私有 wheel'",
                 "source = json.loads(package.read_text('direct_url.json'))",
                 "assert source['url'].startswith('file:'), '私有 Omni 不是源码 wheel'",
