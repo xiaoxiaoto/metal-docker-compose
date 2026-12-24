@@ -26,8 +26,10 @@ import json
 import logging
 import math
 import os
+import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -193,8 +195,92 @@ def _routes(routes, services):
     return result
 
 
+def _log_rotation(config):
+    if config is None:
+        return None
+    if not isinstance(config, dict):
+        raise ValueError("log_rotation must be an object")
+    allowed = {"files", "max_bytes", "backups", "interval_seconds"}
+    if set(config) - allowed:
+        raise ValueError("invalid configuration keys for log_rotation")
+    files = config.get("files")
+    if (
+        not isinstance(files, list)
+        or not files
+        or any(
+            not isinstance(item, str)
+            or not item
+            or any(ord(c) < 32 or ord(c) == 127 for c in item)
+            or not (item.startswith("/") or item.startswith("~/"))
+            for item in files
+        )
+    ):
+        raise ValueError("log_rotation.files must be a nonempty array of absolute or ~/ paths")
+    max_bytes = config.get("max_bytes", 20 * 1024 * 1024)
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 65536 <= max_bytes <= 1024**3:
+        raise ValueError("log_rotation.max_bytes must be an integer between 65536 and 1073741824")
+    backups = config.get("backups", 3)
+    if isinstance(backups, bool) or not isinstance(backups, int) or not 1 <= backups <= 20:
+        raise ValueError("log_rotation.backups must be an integer between 1 and 20")
+    interval = _positive(config.get("interval_seconds", 3600), "log_rotation.interval_seconds")
+    if not 10.0 <= interval <= 86400.0:
+        raise ValueError("log_rotation.interval_seconds must be between 10 and 86400")
+    return {
+        "files": list(files),
+        "max_bytes": max_bytes,
+        "backups": backups,
+        "interval_seconds": interval,
+    }
+
+
+def rotate_log_file(path_value, max_bytes, backups):
+    """Copy-and-truncate a user-owned regular log file without interrupting active writers."""
+    path = Path(os.path.abspath(Path(path_value).expanduser()))
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return False
+        if info.st_size < max_bytes:
+            return False
+        for index in range(backups - 1, 0, -1):
+            src = Path(f"{path}.{index}")
+            dst = Path(f"{path}.{index + 1}")
+            if src.exists():
+                if src.is_symlink() or dst.is_symlink():
+                    raise OSError("refusing to rotate symlinked backup log")
+                os.replace(src, dst)
+        backup_first = Path(f"{path}.1")
+        if backup_first.is_symlink():
+            raise OSError("refusing to overwrite symlinked backup log")
+        tmp_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.rotate.")
+        temporary = Path(tmp_name)
+        try:
+            os.chmod(tmp_fd, 0o600)
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(tmp_fd, "wb") as output:
+                while True:
+                    chunk = os.read(fd, 1024 * 1024)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+            os.replace(temporary, backup_first)
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return True
+    finally:
+        os.close(fd)
+
+
 def load_config(path):
-    """Read/validate JSON and return {'services': ..., 'routes': ...}."""
+    """Read/validate JSON and return {'services': ..., 'routes': ..., 'log_rotation': ...}."""
 
     def unique_object(pairs):
         result = {}
@@ -206,10 +292,14 @@ def load_config(path):
 
     with open(path, encoding="utf-8") as stream:
         config = json.load(stream, object_pairs_hook=unique_object)
-    if not isinstance(config, dict) or set(config) - {"services", "routes"}:
-        raise ValueError("configuration must contain services and optional routes only")
+    if not isinstance(config, dict) or set(config) - {"services", "routes", "log_rotation"}:
+        raise ValueError("configuration must contain services and optional routes/log_rotation only")
     services = _services(config.get("services"))
-    return {"services": services, "routes": _routes(config.get("routes", {}), services)}
+    return {
+        "services": services,
+        "routes": _routes(config.get("routes", {}), services),
+        "log_rotation": _log_rotation(config.get("log_rotation")),
+    }
 
 
 class _Service:
@@ -236,15 +326,17 @@ class Manager:
     the HTTP server's workers before close() to drain active requests on exit.
     """
 
-    def __init__(self, services, cwd=None, routes=None):
+    def __init__(self, services, cwd=None, routes=None, log_rotation=None):
         configs = _services(services)
         self.services = {name: _Service(name, config) for name, config in configs.items()}
         self.routes = _routes(routes or {}, configs)
+        self.log_rotation = _log_rotation(log_rotation)
         self.cwd = os.fspath(Path(cwd or os.getcwd()).resolve())
         self._loading = threading.Lock()
         self._closing = threading.Event()
         self._starts = []
         self._starts_lock = threading.Lock()
+        self._next_log_rotation = time.monotonic()
         self._reaper = threading.Thread(target=self._reap, name="lifecycle-idle", daemon=True)
         self._reaper.start()
 
@@ -512,8 +604,24 @@ class Manager:
                 service.idle_since = time.monotonic()
             service.condition.notify_all()
 
+    def _maybe_rotate_logs(self):
+        if not self.log_rotation or time.monotonic() < self._next_log_rotation:
+            return
+        self._next_log_rotation = time.monotonic() + self.log_rotation["interval_seconds"]
+        for path in self.log_rotation["files"]:
+            try:
+                if rotate_log_file(
+                    path,
+                    self.log_rotation["max_bytes"],
+                    self.log_rotation["backups"],
+                ):
+                    LOG.info("rotated log file: %s", path)
+            except OSError as exc:
+                LOG.warning("log rotation skipped for %s: %s", path, exc)
+
     def _reap(self):
         while not self._closing.wait(0.25):
+            self._maybe_rotate_logs()
             for service in self.services.values():
                 with service.condition:
                     if (
@@ -582,6 +690,7 @@ class ProxyServer(ThreadingHTTPServer):
     daemon_threads = False
     block_on_close = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def __init__(self, address, manager):
         if address[0] != "127.0.0.1":
@@ -750,6 +859,9 @@ class _Handler(BaseHTTPRequestHandler):
                     connection.putheader(name, value)
             connection.putheader("Content-Length", str(length))
             connection.putheader("Connection", "close")
+            # Establish the TCP connection before marking dispatched so a
+            # pre-connect failure (e.g. ECONNREFUSED) never falsely pins the service.
+            connection.connect()
             context["dispatched"] = True
             connection.endheaders()
             while True:
@@ -940,7 +1052,12 @@ def main(argv=None):
         config = load_config(args.config)
     except (OSError, ValueError) as exc:
         parser.error(f"invalid lifecycle configuration: {exc}")
-    manager = Manager(config["services"], args.config.resolve().parent, config["routes"])
+    manager = Manager(
+        config["services"],
+        args.config.resolve().parent,
+        config["routes"],
+        log_rotation=config["log_rotation"],
+    )
     try:
         server = ProxyServer(("127.0.0.1", args.port), manager)
     except BaseException:

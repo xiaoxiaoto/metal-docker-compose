@@ -49,8 +49,8 @@ ANE 与 streaming 的职责边界及兼容／验证要求记录在 [`AGENTS.md`]
 锁定。公共环境必须使用 `uv sync --locked --no-dev --no-editable` 安装根包，不得使用
 `--no-install-project`。`common_env/prepare_optimizations.py` 根据固定版本分别构建 Metal、Omni Metal
 补丁 wheel。补丁按目标上游归属：vLLM 补丁位于 `extensions/vllm/`，vLLM Metal 补丁位于
-`extensions/vllm_metal/patches/`，Omni / 模型专属补丁位于 `extensions/vllm_omni/` 对应
-子目录，Omni Metal 补丁位于 `extensions/vllm_omni_metal/`；部署准备器只引用这些集中路径
+`extensions/vllm_metal/patches/`（包含显式模型优化入口，以及 one-shot `STTModelRunner` 的 256 MiB MLX buffer cache 上限与请求后缓存回收），Omni / 模型专属补丁位于 `extensions/vllm_omni/` 对应
+子目录，Omni Metal 补丁位于 `extensions/vllm_omni_metal/`（包含原生/扩散执行步的 Darwin Objective-C `@autoreleasepool` 作用域与空闲 Torch MPS 缓存回收，不修改 MPS 内存水位）；部署准备器只引用这些集中路径
 并纳入指纹。H2O 私有 wheel 仍按共享 hook 后叠加业务双向补丁并继承公共扩展。
 共享 Omni Metal 补丁保持 SHM 清理返回值合同：实际 unlink 返回 true，缺失返回 false；上游按前缀统计资源回收数量，不改变 codec 或模型拓扑。
 
@@ -99,13 +99,13 @@ H2O 不再保留模型私有的 ANE／动态量化适配器和离线准备器。
 | 模型 | mode | 空闲卸载 |
 |---|---|---|
 | `h2o-lightning-4b` | `resident` | 不自动卸载 |
-| `higgs-audio-v3-tts-4b` | `dynamic` | 300 秒 |
-| `yue2-3b` | `dynamic` | 300 秒 |
-| `moss-transcribe-diarize` | `dynamic` | 300 秒 |
-| `paddleocr-vl-1.8` | `dynamic` | 300 秒 |
+| `higgs-audio-v3-tts-4b` | `dynamic` | 900 秒 |
+| `yue2-3b` | `dynamic` | 600 秒 |
+| `moss-transcribe-diarize` | `dynamic` | 900 秒 |
+| `paddleocr-vl-1.8` | `dynamic` | 900 秒 |
 | `qwen-image-2.1-turbo` | `dynamic` | 300 秒 |
 | `seedvr2` | `dynamic` | 300 秒 |
-| `wevisone-vl-4b` | `dynamic` | 300 秒 |
+| `wevisone-vl-4b` | `dynamic` | 600 秒 |
 
 WeVisOne 显式配置600秒启动、1800秒请求预算；网关命名路由等待2400秒，以覆盖冷启动与完整推理。公共优化默认关闭，与生命周期 `dynamic` 无关。
 
@@ -122,22 +122,26 @@ python3 -I runtime_mgmt/model_lifecycle.py --config /absolute/path/services.json
 - 只对经过总代理/生命周期代理的请求提供保活保证。不要直连动态模型端口推理；旁路请求不计数，不能保证不会遇到空闲卸载。
 - 启动命令必须是有界、事务式的启动器：非零退出前清理自己创建的资源，不停止外部服务。命令须在独立120秒事务预算内完成；模型加载就绪由 `startup_timeout` 另行控制。HTTP等待超时不会杀掉正在确认bootstrap结果的启动器；后台收取成功结果后回收自己启动的模型。停止命令最多60秒，管理器退出预算覆盖全部服务的串行回收。
 
-每次执行根目录 `./start.sh [目标]`（包括默认、`gateway` 和 `lifecycle`）都重建共享环境：先联网版本预检，再原子关闭生命周期请求入口并安全停止所有依赖模型，删除历史共享环境和私有 overlay，然后从空目录安装、验证并激活。停止失败或仍有引用环境的进程时拒绝删除；构建失败不回退旧环境，相关模型保持不可用。权重、下载缓存、wheel/量化资产和日志保留。所选动态目标每次重新运行 `--prepare-only` 生成匹配新环境的 plist，保持冷状态；HTTP 冷启动仍只加载已准备部署，不下载或重建。
+根目录 `./start.sh [--rebuild] [目标...]` 默认先执行联网版本预检并计算共享环境指纹：若 `current` 指向同指纹且通过完整复核（`.ready`、`backend.json`、解释器归属、`check_versions.py --omni` 与 `pip check`），则**直接复用共享环境，保留正在运行的服务与其他模型已有私有 overlay**。仅当配置/锁文件/扩展源码指纹变化、完整性复核失败，或显式传入 `--rebuild` 时，才原子关闭生命周期请求入口并安全停止所有依赖模型、删除历史共享环境和私有 overlay，然后从空目录安装、验证并激活。停止失败或仍有引用环境的进程时拒绝删除；构建失败不回退旧环境。权重、下载缓存、wheel/量化资产和日志保留。所选动态目标在冷态运行 `--prepare-only` 生成或校验 plist，已运行且与当前后端一致的动态服务保持不中断；HTTP 冷启动仍只加载已准备部署，不下载或重建。
 
 ```bash
-./start.sh gateway   # 停模型、删除历史环境并重建共享后端，然后启动管理器和网关
-./start.sh yue2      # 同样重建共享后端，再准备 YuE2 私有环境和 plist；不加载权重
+./start.sh dynamic          # 准备全部 7 个动态模型（跳过常驻 H2O）；首次或依赖变化时自动重建共享后端
+./start.sh higgs moss       # 支持一次指定多个目标；共享后端指纹未变时复用已有环境，不清空其他模型
+./start.sh --rebuild all    # 强制安全停服、清理历史环境并重建共享后端，再加载 H2O 并准备全部动态模型
 python3 -I runtime_mgmt/lifecycle_control.py status
+python3 -I runtime_mgmt/lifecycle_control.py doctor             # 一站式巡检网关、管理器、plist、内存、磁盘、日志与自启
+python3 -I runtime_mgmt/lifecycle_control.py rotate-logs        # 手动安全 copy-truncate 轮转本机日志（默认 20 MiB × 3 份）
+python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户登录自启代理（uninstall-autostart 移除）
 # 首次实际推理使用下文对应模型的 curl；冷启动需在 --max-time 中另留最多600秒
 ```
 
-控制器将通用核心、适配器和配置复制到 `~/Library/Application Support/model-lifecycle/`，以 `com.local.model-lifecycle` 运行，监听 `127.0.0.1:18100`；日志位于 `~/Library/Logs/model-lifecycle*.log`。启动前核对现有任务和端口；配置/代码变化时拒绝静默重启。应用配置需先确认无在途请求，再 `./stop.sh lifecycle`、`./start.sh gateway`。管理器停止会回收其持有且空闲的动态服务，外部服务不受影响；在途请求拒绝停止。
+控制器将通用核心、适配器和配置复制到 `~/Library/Application Support/model-lifecycle/`，以 `com.local.model-lifecycle` 运行，监听 `127.0.0.1:18100`（配置 `KeepAlive.SuccessfulExit=false` 与 5 秒节流，仅在非零异常退出时自动拉起；正常停止不重启）；日志位于 `~/Library/Logs/model-lifecycle*.log`。`runtime_mgmt/model-lifecycle.json` 同时配置了后台 `log_rotation`（默认每小时对全部本机模型与管理器日志执行不超过 20 MiB、保留 3 份的 copy-truncate 轮转，不中断运行中的日志写入进程）。`install-autostart` 在 `~/Library/LaunchAgents/com.local.model-lifecycle-boot.plist` 写入轻量登录引导代理，登录时幂等调用 `lifecycle_control.py start`。启动前核对现有任务和端口；配置/代码变化时拒绝静默重启。应用配置需先确认无在途请求，再 `./stop.sh lifecycle`、`./start.sh gateway`。管理器停止会回收其持有且空闲的动态服务，外部服务不受影响；在途请求拒绝停止。
 
 配置复制安装后才生效，运行中的管理器不会热读源码目录中的 JSON。应用配置前先确认并排空在途请求；停止管理器和重建网关会影响统一入口。
 
 从已运行的显式部署切到动态时：先确认该模型无在途请求，用原 `./stop.sh <目标>` 停止，再经总代理请求；下一次由管理器启动才归其所有。不修改或自动停止当前服务。H2O保持常驻，shim仍由原Compose管理。
 
-冷启动额外检查保守空闲内存与磁盘：普通模型至少16GiB、Qwen-Image至少36GiB、SeedVR2至少24GiB，plist所在盘至少2GiB。可用内存按系统 `memory_pressure -Q` 与物理内存估算，可能保守拒绝；不主动驱逐其他模型或提高MPS水位。此检查不等于生成峰值保证；单纯串行加载也不能保证多模型并驻可行。SeedVR2保留1800秒启动等待，未准备时不会因配置动态就自动下载。
+冷启动额外检查保守空闲内存与磁盘：普通模型至少16GiB、Qwen-Image至少36GiB、SeedVR2至少24GiB，plist所在盘至少2GiB。可用内存按系统 `memory_pressure -Q` 与物理内存估算，首次不足时在 10 秒内每秒重采样以平滑进程刚退出后的瞬态抖动，持续不足仍保守拒绝；不主动驱逐其他模型或提高MPS水位。此检查不等于生成峰值保证；单纯串行加载也不能保证多模型并驻可行。SeedVR2保留1800秒启动等待，未准备时不会因配置动态就自动下载。
 
 
 ## 启停
@@ -145,46 +149,51 @@ python3 -I runtime_mgmt/lifecycle_control.py status
 先启动 Docker Desktop，在项目根目录执行：
 
 ```bash
-./start.sh          # 默认也先停模型、删历史环境并重建，再启动管理器和总代理
-./start.sh gateway  # 同上；更新代理配置时使用
-./start.sh h2o      # 重建共享环境 + 总代理 + H2O 模型与 shim
-./start.sh higgs    # 重建共享环境 + 总代理 + 准备动态 Higgs
-./start.sh yue2     # 重建共享环境 + 总代理 + 准备动态 YuE2
-./start.sh moss     # 重建共享环境 + 总代理 + 准备动态 MOSS
-./start.sh paddleocr # 重建共享环境 + 总代理 + 准备动态 PaddleOCR-VL-1.8
-./start.sh qwenimage # 重建共享环境 + 总代理 + 准备动态 Qwen-Image
-./start.sh seedvr2   # 重建共享环境并准备 SeedVR2；不加载权重
-./start.sh wevisone  # 重建共享环境 + 总代理 + 准备动态 WeVisOne-VL-4B
-./start.sh all      # 仅重建一次共享环境，再加载 H2O、准备所有动态目标
-./start.sh lifecycle # 同样重建共享环境，然后仅启动管理器
+./start.sh             # 默认 gateway；指纹未变时复用已验证共享后端，启动/更新管理器和总代理
+./start.sh gateway     # 同上；更新代理配置时使用
+./start.sh dynamic     # 准备全部 7 个动态模型（跳过 H2O），使全部动态模型随时可按需冷启动
+./start.sh higgs moss  # 支持多目标；指纹未变时保留已有服务与其他模型私有 overlay
+./start.sh h2o         # 启动 H2O 模型与 shim（resident）
+./start.sh higgs       # 准备动态 Higgs
+./start.sh yue2        # 准备动态 YuE2
+./start.sh moss        # 准备动态 MOSS
+./start.sh paddleocr   # 准备动态 PaddleOCR-VL-1.8
+./start.sh qwenimage   # 准备动态 Qwen-Image
+./start.sh seedvr2     # 准备动态 SeedVR2；不加载权重
+./start.sh wevisone    # 准备动态 WeVisOne-VL-4B
+./start.sh all         # 加载 H2O 并按顺序准备全部动态目标
+./start.sh lifecycle   # 仅启动/校验生命周期管理器
+./start.sh --rebuild dynamic  # 强制安全停服、清理历史环境并重建共享后端后再准备全部动态模型
 ./start.sh --help
 ```
 
 ```bash
-./stop.sh          # 默认只停止总代理
-./stop.sh gateway  # 同上，不停止模型
-./stop.sh h2o      # 只停止 H2O 模型及 shim
-./stop.sh higgs    # 只停止 Higgs
-./stop.sh yue2     # 只停止 YuE2
-./stop.sh moss     # 只停止 MOSS
-./stop.sh paddleocr # 只停止 PaddleOCR-VL-1.8
-./stop.sh qwenimage # 只停止 Qwen-Image-2.1-Turbo
-./stop.sh seedvr2   # 只停止 SeedVR2
-./stop.sh wevisone  # 只停止 WeVisOne-VL-4B
-./stop.sh lifecycle # 安全停止管理器；有在途请求则拒绝
-./stop.sh all      # 停止总代理及全部模型
+./stop.sh              # 默认只停止总代理
+./stop.sh gateway      # 同上，不停止模型
+./stop.sh dynamic      # 按逆序停止全部 7 个动态模型（不停止总代理、管理器与 H2O）
+./stop.sh higgs moss   # 支持多目标停止
+./stop.sh h2o          # 只停止 H2O 模型及 shim
+./stop.sh higgs        # 只停止 Higgs
+./stop.sh yue2         # 只停止 YuE2
+./stop.sh moss         # 只停止 MOSS
+./stop.sh paddleocr    # 只停止 PaddleOCR-VL-1.8
+./stop.sh qwenimage    # 只停止 Qwen-Image-2.1-Turbo
+./stop.sh seedvr2      # 只停止 SeedVR2
+./stop.sh wevisone     # 只停止 WeVisOne-VL-4B
+./stop.sh lifecycle    # 安全停止管理器；有在途请求则拒绝
+./stop.sh all          # 停止总代理、管理器及全部模型
 ./stop.sh --help
 ```
 
 Higgs、YuE2 和 MOSS 的启停脚本不操作总代理。H2O shim 由 `composes/h2o-lightning-4b/docker-compose.yml` 管理，绑定 `127.0.0.1:8740`；H2O 启停脚本同时管理模型和 shim。
 
-每次根目录启动都会先停用所有依赖模型并删除历史共享/私有环境，随后只恢复指定目标；`all` 在同一次共享重建后按原顺序处理全部目标，任一步失败停止后续操作。resident 显式加载并在最后校验聚合列表；dynamic 每次调用子目录 `start.sh --prepare-only` 重建所需私有环境和 plist，不加载权重。仅执行 `gateway` / `lifecycle` 不恢复模型部署，旧 plist 可能引用已删除的私有环境；使用模型前应执行对应目标，或使用 `all` 一次准备全部。HTTP 冷启动、健康、列表和配置登记均不替代真实推理验收。
+当共享后端指纹未变且通过复核时，根目录 `./start.sh` 复用现有共享环境并保留已准备的其他模型私有 overlay 及运行中的健康服务；当依赖/补丁指纹变化或显式传入 `--rebuild` 触发重建时，会先安全停用所有依赖模型并删除历史共享与私有环境，此时需用 `./start.sh dynamic` 或 `./start.sh all` 重新准备全部动态目标。resident 显式加载并在最后校验聚合列表；dynamic 冷态调用子目录 `start.sh --prepare-only` 准备私有环境和 plist，不加载权重；已运行且与当前后端一致的 dynamic 服务保持不中断。HTTP 冷启动、健康、列表和配置登记均不替代真实推理验收。
 
-`all` 的模型顺序为 `h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone`；停止 `all` 先关闭网关和生命周期管理器，再按相反顺序停止模型。WeVisOne 部署目录为 [`composes/wevisone-vl-4b/`](composes/wevisone-vl-4b/README.md)，本机端口8101，launchctl label为 `com.local.wevisone-vl-4b-metal`；plist位于 `~/Library/Application Support/wevisone-vl-4b/com.local.wevisone-vl-4b-metal.plist`。
+`all` 的模型顺序为 `h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone`，`dynamic` 为 `higgs yue2 moss paddleocr qwenimage seedvr2 wevisone`；停止 `all` 先关闭网关和生命周期管理器，再按相反顺序停止模型，`stop.sh dynamic` 按相反顺序停止全部 7 个动态模型。WeVisOne 部署目录为 [`composes/wevisone-vl-4b/`](composes/wevisone-vl-4b/README.md)，本机端口8101，launchctl label为 `com.local.wevisone-vl-4b-metal`；plist位于 `~/Library/Application Support/wevisone-vl-4b/com.local.wevisone-vl-4b-metal.plist`。
 
-### 每次根目录启动前重建共享环境
+### 共享环境复用与重建合同
 
-公共环境的构建和校验脚本统一位于 `common_env/`，根目录保留 `pyproject.toml`、`uv.lock` 和 `.python-version` 作为 uv 项目配置。根目录所有有效启动目标均调用 `common_env/prepare_backend.py`，不复用已有 `.ready` 环境；帮助、非法参数和前置检查失败不执行删除。直接调用准备器也执行同一重建合同。HTTP 动态冷启动不调用准备器。
+公共环境的构建和校验脚本统一位于 `common_env/`，根目录保留 `pyproject.toml`、`uv.lock` 和 `.python-version` 作为 uv 项目配置。根目录所有有效启动目标均调用 `common_env/prepare_backend.py`：默认先执行联网版本预检、锁文件一致性校验与指纹比对，若 `current` 已指向同指纹 `.ready` 环境且通过完整性复核（`backend.json`、uv 托管解释器归属、`check_versions.py --omni` 与 `pip check`），则直接复用该共享环境；仅在指纹变化、复核失败或显式 `--rebuild` 时执行完整停服清理与重建。帮助、非法参数和前置检查失败不执行删除。直接调用 `common_env/prepare_backend.py [--rebuild]` 执行同一合同。HTTP 动态冷启动不调用准备器。
 
 后端准备器读取 macOS 系统 HTTP/HTTPS 代理并传给 Git、uv 和 pip；已有同名大小写代理环境变量（包括空值）优先，不硬编码端口、不关闭 TLS 校验。准备完成前统一入口可能不可用，应等待根目录命令成功后再执行身份检查和真实推理 curl。
 
@@ -202,12 +211,12 @@ Higgs、YuE2 和 MOSS 的启停脚本不操作总代理。H2O shim 由 `composes
 
 1. 获取共享准备锁，联网查询官方 vLLM / Metal 最新稳定标签与 Omni main commit，仅报告上游发布信息；网络失败或返回无效仍拒绝准备。实际安装由 `pyproject.toml` 的版本和固定源码 commit、`uv.lock` 决定，不因官方发布新版拒绝项目锁定版本，也不自动升级。当前核心为 vLLM/Metal/Omni/Omni Metal `0.34.0`；构建版本覆盖必须与依赖声明一致。固定来源兼容门禁、安装后版本/来源及 MPS 验收仍必须通过；停止服务前检查 uv 托管 Python 和锁文件一致性。远端最新标签和 main 前移不参与环境指纹。
 2. 原子 drain 并停止生命周期管理器；有在途、加载或未确认完成的请求时拒绝。随后按逆序执行全部模型停止入口，包括 H2O shim；任一步失败不删除环境。
-3. 核对 launchctl 任务退出、无残留进程引用环境后，仅删除 `~/.local/share/local-model-backend/runtime/<16位指纹>/`、`overlays/<模型>/<16位指纹>/` 和 `current` 链接。拒绝符号链接环境及异常所有权；其他资产、权重、下载缓存和日志保留。
+3. 核对 launchctl 任务退出、无残留进程引用环境后，仅删除 `~/.local/share/local-model-backend/runtime/<指纹>/`、`overlays/<模型>/<指纹>/`（16–64 位十六进制目录）和 `current` 链接。拒绝符号链接环境及异常所有权；其他资产、权重、下载缓存和日志保留。
 4. 设置 `UV_PROJECT_ENVIRONMENT` 指向当前指纹的空目录，以 `uv sync --locked --no-dev --no-editable` 安装根扩展包与完整锁定依赖；强制 uv 托管解释器，核对新环境的基础解释器与预检选择一致。源码包由 uv 隔离构建非 editable wheel，不修改本地源仓库、Homebrew 或系统 Python。
 5. 显式准备 Metal 原生扩展/库与 Omni Metal 的 Torch-stream attention launcher，再以选定 Python `-I` 执行 `common_env/check_versions.py`、`common_env/check_backend.py` 和 `pip check`，验证源码来源/commit、模块、资源、CPU 数值合同、MPS、非 editable 路径及 launcher。配置/锁文件/校验源码参与指纹，全部通过且指纹未变才写 `.ready` 与 `backend.json` 并原子激活 `current`。失败不恢复已删除环境；下次执行从空目录重建。
 
 
-单目标命令只恢复该目标，其余模型保持停止；动态目标的私有环境和 plist 随准备重新生成，精度/量化参数按本次环境变量与脚本合同选择，不承诺保留旧 plist 的手工设置。需要全部部署时执行一次 `./start.sh all`，不要连续执行多个根目录启动命令并期待前一个模型仍在运行。
+指纹未变时单目标或多目标命令只准备/启动指定目标，保留其余已准备模型与运行中服务；仅在共享后端发生重建（指纹变化或 `--rebuild`）后历史 overlay 才会被清空，此时可用 `./start.sh dynamic` 或 `./start.sh all` 一次恢复全部动态目标。动态目标的精度/量化参数按本次准备时的环境变量与脚本合同写入 plist，不承诺保留旧 plist 的手工设置。
 
 
 共享后端及模型私有适配运行时位于 `~/.local/share/local-model-backend/`：基础环境在 `runtime/<fingerprint>/`，私有覆盖环境在 `overlays/<model>/<fingerprint>/`，`current` 指向通过验证的共享基础环境。模型 plist、工作目录和日志位于各自部署目录对应的用户路径。

@@ -160,7 +160,7 @@ def main():
     require(get_ops() is not None, "Metal paged attention 原生库尚未准备")
 
     for module in (
-        "execution.compat", "execution.runtime", "execution.shm_connector",
+        "execution.autorelease", "execution.compat", "execution.runtime", "execution.shm_connector",
         "native.attention", "native.compat", "native.runner", "native.worker",
         "diffusion.attention", "diffusion.config", "diffusion.ops", "diffusion.worker",
         "ops.mps_attention", "ops.metal_attention", "ops.aot_kernels",

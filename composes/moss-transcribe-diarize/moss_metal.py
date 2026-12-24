@@ -80,6 +80,8 @@ class MossAdapter(STTRuntimeAdapter):
             mx.eval(encoded)
             features.append(encoded)
         result = mx.concatenate(features, axis=1)
+        features.clear()
+        mx.eval(result)
         if not bool(mx.all(mx.isfinite(result)).item()):
             raise ValueError("MOSS encoder emitted non-finite features")
         return result
@@ -101,25 +103,29 @@ class MossAdapter(STTRuntimeAdapter):
         budget = sampling.decode_budget(context_limit - len(prompt_token_ids))
         if budget <= 0:
             raise ValueError("MOSS request has no remaining decode budget")
-        tokens = mx.array([prompt_token_ids], dtype=mx.int32)
-        embeds = self.model.model.language_model.embed_tokens(tokens)
-        embeds[:, mx.array(np.flatnonzero(mask), dtype=mx.int32), :] = audio_features.astype(embeds.dtype)
-        cache = self.model.make_cache()
-        logits = self.model(tokens, input_embeddings=embeds, cache=cache)
-        generated = []
-        stop_ids = set(sampling.sampling_params.stop_token_ids or ())
-        for step in range(budget):
-            if step:
-                logits = self.model(mx.array([[generated[-1]]], dtype=mx.int32), cache=cache)
-            mx.eval(logits)
-            if not bool(mx.all(mx.isfinite(logits[:, -1, :])).item()):
-                raise ValueError("MOSS decoder emitted non-finite logits")
-            token = sampling.next_token(prompt_token_ids, generated, logits[:, -1, :])
-            generated.append(token)
-            if token in stop_ids or (token == self.eot_token and not sampling.sampling_params.ignore_eos):
-                break
-        # Do not fabricate EOS on budget exhaustion: vLLM must report length truncation.
-        return generated
+        tokens = embeds = cache = logits = None
+        try:
+            tokens = mx.array([prompt_token_ids], dtype=mx.int32)
+            embeds = self.model.model.language_model.embed_tokens(tokens)
+            embeds[:, mx.array(np.flatnonzero(mask), dtype=mx.int32), :] = audio_features.astype(embeds.dtype)
+            cache = self.model.make_cache()
+            logits = self.model(tokens, input_embeddings=embeds, cache=cache)
+            generated = []
+            stop_ids = set(sampling.sampling_params.stop_token_ids or ())
+            for step in range(budget):
+                if step:
+                    logits = self.model(mx.array([[generated[-1]]], dtype=mx.int32), cache=cache)
+                mx.eval(logits)
+                if not bool(mx.all(mx.isfinite(logits[:, -1, :])).item()):
+                    raise ValueError("MOSS decoder emitted non-finite logits")
+                token = sampling.next_token(prompt_token_ids, generated, logits[:, -1, :])
+                generated.append(token)
+                if token in stop_ids or (token == self.eot_token and not sampling.sampling_params.ignore_eos):
+                    break
+            # Do not fabricate EOS on budget exhaustion: vLLM must report length truncation.
+            return generated
+        finally:
+            audio_features = tokens = embeds = cache = logits = None
 
 
 def register():

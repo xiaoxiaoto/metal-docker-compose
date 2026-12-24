@@ -2,6 +2,11 @@
 # Preserve upstream topology, sampling and chunking; change Metal resource settings only.
 async_chunk: true
 
+speech_cache:
+  resolve_max_bytes: 134217728
+  resolve_max_entries: 64
+  speaker_max_bytes: 67108864
+
 connectors:
   connector_of_shared_memory:
     name: SharedMemoryConnector

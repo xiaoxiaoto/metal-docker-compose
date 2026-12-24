@@ -3,7 +3,7 @@
 Apple Silicon 本机使用 **vllm-omni + vllm-omni-metal**，执行上游原生 **Talker → Code2Wav** 双阶段。本目录不再运行 Docker 代理；统一入口由根目录总代理提供，不在 Linux 容器中加载 Metal 模型。
 
 不再使用旧 `higgs_metal`、mlx-audio 融合适配器或自建 HTTP server；接口、模型采样和 codec 由上游 Omni 提供。
-根目录将本模型配置为 **dynamic，空闲300秒卸载**。每次根目录启动（包括默认/gateway/lifecycle）先安全停止所有依赖模型、删除历史共享环境和私有 overlay，再重建共享后端；停止失败不删除，构建失败不回退。`./start.sh higgs` 每次调用本目录 `./start.sh --prepare-only` 重建私有环境和 plist，首次推理才离线加载。权重、下载缓存、量化资产和日志保留；精度/量化参数以本次设置为准。详见[根目录重建合同](../../README.md#每次根目录启动前重建共享环境)。
+根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh higgs` 或 `./start.sh dynamic` 在冷态调用本目录 `./start.sh --prepare-only` 准备私有环境和 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存、量化资产和日志保留；精度/量化参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
 冷模型不会出现在聚合列表，单模型身份查询返回503且不唤醒；先用根目录 `python3 -I runtime_mgmt/lifecycle_control.py status` 检查登记，再发送下文真实推理curl，完成后复查身份。冷请求在原600秒推理预算之外另留最多600秒加载时间。动态保活只覆盖经总代理的请求，勿旁路直连8095推理。
 
@@ -22,7 +22,7 @@ Apple Silicon 本机使用 **vllm-omni + vllm-omni-metal**，执行上游原生 
 - 软件准备保留官方联网预检，但不会随 Omni main 自动升级；MPS 与 `pip check` 等安装验证通过后才激活共享环境。模型只在准备阶段下载，launchctl 离线加载。构建失败不恢复旧环境，模型缓存保留。
 - 根目录 `./start.sh higgs` / `all` 每次传入本轮重建的 `VLLM_BACKEND_PYTHON`，重新生成所选模型的私有环境和 plist，不再复用旧动态部署。
 
-`metal-deploy.yaml` 保留上游 Higgs profile 的原生 sampling、connector 和 async chunk。两个阶段设置 `max_num_seqs=1`、`CUSTOM` MPS SDPA、同步调度和关闭 prefix caching；Code2Wav 模型专用动态量化适配只存在于 Higgs 私有 Omni wheel。每阶段 `gpu_memory_utilization=0.3`，KV 分配保留系统内存 headroom。
+`metal-deploy.yaml` 保留上游 Higgs profile 的原生 sampling、connector 和 async chunk，并将 APIServer 的 `speech_cache` 限制为 `resolve_max_bytes=128 MiB`、`resolve_max_entries=64`、`speaker_max_bytes=64 MiB`。两个阶段设置 `max_num_seqs=1`、`CUSTOM` MPS SDPA、同步调度和关闭 prefix caching；Code2Wav 模型专用动态量化适配与参考音频编码器的线程锁 / Darwin `@autoreleasepool` / `torch.mps.empty_cache()` 回收钩子只存在于 Higgs 私有 Omni wheel。每阶段 `gpu_memory_utilization=0.3`，KV 分配保留系统内存 headroom。
 Metal SHM 适配遵守上游前缀资源回收合同；逐 key 清理返回是否实际 unlink，统计不修改 stage、音频或 chunk 语义。
 
 ## 启停与迁移

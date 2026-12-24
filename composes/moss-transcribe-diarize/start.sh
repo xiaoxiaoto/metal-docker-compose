@@ -79,7 +79,8 @@ config = {
         '--trust-remote-code', '--host', '127.0.0.1', '--port', '8097',
         '--dtype', 'bfloat16', '--max-model-len', '8192', '--max-num-seqs', '1',
         '--enforce-eager', '--no-enable-prefix-caching', '--no-enable-chunked-prefill',
-        '--no-async-scheduling', '--limit-mm-per-prompt', '{"audio":1,"image":0,"video":0}'],
+        '--no-async-scheduling', '--mm-processor-cache-gb', '0',
+        '--limit-mm-per-prompt', '{"audio":1,"image":0,"video":0}'],
     # launchd may lack TCC access to Documents; all model/code paths are absolute.
     'WorkingDirectory': str(target.parent), 'RunAtLoad': True, 'KeepAlive': False,
     'ExitTimeOut': 30, 'AbandonProcessGroup': False,

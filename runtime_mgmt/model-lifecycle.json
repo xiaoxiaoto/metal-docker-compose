@@ -12,7 +12,7 @@
     },
     "higgs-audio-v3-tts-4b": {
       "mode": "dynamic",
-      "idle_timeout": 300,
+      "idle_timeout": 900,
       "request_timeout": 1800,
       "upstream": "http://127.0.0.1:8095",
       "ready_path": "/v1/models",
@@ -22,7 +22,7 @@
     },
     "yue2-3b": {
       "mode": "dynamic",
-      "idle_timeout": 300,
+      "idle_timeout": 600,
       "upstream": "http://127.0.0.1:8096",
       "ready_path": "/v1/models",
       "ready_model": "yue2-3b",
@@ -31,7 +31,7 @@
     },
     "moss-transcribe-diarize": {
       "mode": "dynamic",
-      "idle_timeout": 300,
+      "idle_timeout": 900,
       "upstream": "http://127.0.0.1:8097",
       "ready_path": "/v1/models",
       "ready_model": "moss-transcribe-diarize",
@@ -40,7 +40,7 @@
     },
     "paddleocr-vl-1.8": {
       "mode": "dynamic",
-      "idle_timeout": 300,
+      "idle_timeout": 900,
       "upstream": "http://127.0.0.1:8098",
       "ready_path": "/v1/models",
       "ready_model": "paddleocr-vl-1.8",
@@ -68,7 +68,7 @@
     },
     "wevisone-vl-4b": {
       "mode": "dynamic",
-      "idle_timeout": 300,
+      "idle_timeout": 600,
       "startup_timeout": 600,
       "request_timeout": 1800,
       "upstream": "http://127.0.0.1:8101",
@@ -77,5 +77,30 @@
       "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/wevisone-vl-4b/com.local.wevisone-vl-4b-metal.plist", "8101"],
       "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/wevisone-vl-4b/com.local.wevisone-vl-4b-metal.plist", "8101"]
     }
+  },
+  "log_rotation": {
+    "max_bytes": 20971520,
+    "backups": 3,
+    "interval_seconds": 3600,
+    "files": [
+      "~/Library/Logs/model-lifecycle.log",
+      "~/Library/Logs/model-lifecycle.error.log",
+      "~/Library/Logs/h2o-lightning-vllm.log",
+      "~/Library/Logs/h2o-lightning-vllm.error.log",
+      "~/Library/Logs/higgs-tts-3-metal.log",
+      "~/Library/Logs/higgs-tts-3-metal.error.log",
+      "~/Library/Logs/yue2-3b-metal.log",
+      "~/Library/Logs/yue2-3b-metal.error.log",
+      "~/Library/Logs/moss-transcribe-diarize-metal.log",
+      "~/Library/Logs/moss-transcribe-diarize-metal.error.log",
+      "~/Library/Logs/paddleocr-vl-metal.log",
+      "~/Library/Logs/paddleocr-vl-metal.error.log",
+      "~/Library/Logs/qwen-image-2.1-turbo-metal.log",
+      "~/Library/Logs/qwen-image-2.1-turbo-metal.error.log",
+      "~/Library/Logs/seedvr2-metal.log",
+      "~/Library/Logs/seedvr2-metal.error.log",
+      "~/Library/Logs/wevisone-vl-4b-metal.log",
+      "~/Library/Logs/wevisone-vl-4b-metal.error.log"
+    ]
   }
 }

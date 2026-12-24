@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 PROJECT = Path(__file__).resolve().parent.parent
 PATCHES = {
     "vllm-metal": PROJECT / "extensions/vllm_metal/patches/vllm-metal-model-optimizers.patch",
+    "vllm-omni-metal": PROJECT / "extensions/vllm_omni_metal/vllm-omni-metal-execution-lifecycle.patch",
 }
 EXTENSION = "vllm-metal-extensions"
 EXTENSION_SOURCE = PROJECT / "extensions/vllm_metal"

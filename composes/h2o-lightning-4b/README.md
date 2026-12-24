@@ -72,7 +72,7 @@ vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-projec
 - 为保证双向语义，显式启用 `--additional-config '{\"bidirectional_attention\":true}'`，整个引擎关闭 prefix caching 与 chunked prefill，使用 `mamba-cache-mode=none`，40960 上下文与同等整段 batch token 预算。**取舍是 one-way 也不复用前缀缓存**；不声称实现官方 CUDA fork 的请求级缓存优化。双向仅允许单 token 读出，不用于自回归生成；量化 KV、speculative、PP/TP/DP、KV transfer 等未支持组合明确拒绝，不静默回退。
 - 保留官方配置：题型温度 `choice=0.75`、`noul=0.8`、`score=0.65`，真假概率 floor `0.801`，图像温度 `0.65`；模型权重和 embedding lookup 保持 BF16，补丁按 `head_dtype=float32` 实施真正 FP32 输出投影，不是 BF16 计算后转型，不放宽官方 three-probe 容差。
 - BOX 通过 `LIGHTNING_BOX_ENABLED=1` 开启，保留官方 `generate`、`generation` 置信度校准与 `presence` 设置；Compose 镜像增加固定 Pillow `13.0.0`，以支持官方绘框路径。保留每次最多4张图、每张1048576像素、`max-logprobs=128`、4并发和 `gpu-memory-utilization=0.55`。这些不是官方 H100 性能或基准结果的复现。
-- 根目录 `./start.sh h2o` 每次离线校验权重后重建共享环境：安全停止生命周期管理器及全部依赖模型，删除历史共享环境和私有 overlay，再安装验证共享后端，随后构建 H2O 私有补丁 wheel 并加载。停止失败不删除；构建失败不回退旧环境。权重、下载缓存、量化资产和日志保留。缺权重时不重建、不启服务；详见[根目录重建合同](../../README.md#每次根目录启动前重建共享环境)。
+- 根目录 `./start.sh h2o` 先离线校验权重，再调用共享准备器（指纹未变默认复用已验证共享环境并保留已有其他模型 overlay；依赖变化或加 `--rebuild` 时安全停止生命周期管理器及全部依赖模型，删除历史环境并重建），随后构建/校验 H2O 私有补丁 wheel 并加载。停止失败不删除；构建失败不回退旧环境。权重、下载缓存、量化资产和日志保留。缺权重时不重建、不启服务；详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 - 共享后端准备阶段会继承 macOS 系统 HTTP/HTTPS 代理，显式环境变量优先，保留 TLS 校验；无需在代码里填写代理端口。代理程序须已运行。首次后端安装完成前网关可能尚未监听，应等待 `./start.sh h2o` 最终成功，再执行下方身份检查与真实推理 curl。
 - vLLM 由 `com.local.h2o-lightning-vllm` 管理，plist 位于 `~/Library/Application Support/h2o-lightning-shim/`，日志为 `~/Library/Logs/h2o-lightning-vllm.log` 和 `.error.log`。保持离线加载、`spawn`、有限等待和失败时只清理本次启动服务。已注册但不健康、配置不匹配或端口被其他进程占用时拒绝接管，不自动杀进程或覆盖运行配置。
 - H2O 是根目录 `runtime_mgmt/model-lifecycle.json` 中的 `resident`：不自动加载或空闲卸载。`/v1/systemone` 与精确 `/v1/decisions` 经生命周期代理转到 shim；后者必须通过 model 校验。`/v1/chat/completions`、`/v1/completions`、单模型 `/v1/models` 仍到 vLLM，不经过 shim 的提示构造、概率校准与类型转换。
@@ -89,7 +89,7 @@ wheel 构建后逐文件比对归档与固定源码副本（包含 native resour
 ./start.sh h2o
 ```
 
-停止 lifecycle 会影响统一入口，有在途请求时拒绝停止。根目录每次启动（包括默认/gateway/lifecycle）都会安全停止所有依赖模型并删除历史环境重建；单目标只恢复 H2O，其余模型不自动恢复。不要连续执行多个根目录启动命令并期待前一个模型仍运行。
+停止 lifecycle 会影响统一入口，有在途请求时拒绝停止。共享后端指纹未变时 `./start.sh h2o` 默认复用已验证共享环境，不清空其他动态模型私有 overlay；仅在依赖变化或显式 `./start.sh --rebuild h2o` 时才安全停服并重建历史环境，重建后可用 `./start.sh dynamic` 一次补齐全部动态目标。
 
 **验证边界：** 私有 wheel/RECORD、模块归属和原生 Metal 扩展加载检查不能替代真实推理。FP32 head 使用模型原生 forward 验证实际投影，不要求模型支持缺少原生 cache/位置初始化的独立 backbone 调用；不改变 selective logits 的能力门禁，不放宽官方 three-probe。
 

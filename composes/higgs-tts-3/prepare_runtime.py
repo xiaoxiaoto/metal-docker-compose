@@ -251,7 +251,13 @@ def package_private(checkout):
             "    sr: int,\n"
             ") -> torch.Tensor:\n"
             "    with _ENCODER_LOCK:\n"
-            "        return _encode_ref_audio_codes_unlocked(wav, sr)\n\n"
+            "        from vllm_omni_metal.execution.autorelease import autorelease_pool\n"
+            "        with autorelease_pool():\n"
+            "            try:\n"
+            "                return _encode_ref_audio_codes_unlocked(wav, sr)\n"
+            "            finally:\n"
+            "                if torch.backends.mps.is_available():\n"
+            "                    torch.mps.empty_cache()\n\n"
             "def _encode_ref_audio_codes_unlocked(\n"
             "    wav: np.ndarray,\n"
             "    sr: int,\n"
@@ -401,10 +407,11 @@ dist = distribution('vllm-omni')
 root = Path(sys.prefix).resolve()
 records = {str(entry): entry for entry in dist.files or ()}
 for filename, marker, count in (
-    ('higgs_audio_v3_talker.py', '        finish_joint_load(self)\\n', 1),
-    ('higgs_audio_v3_code2wav.py', '        finish_load(self)\\n', 2),
+    ('higgs_audio_v3/higgs_audio_v3_talker.py', '        finish_joint_load(self)\\n', 1),
+    ('higgs_audio_v3/higgs_audio_v3_code2wav.py', '        finish_load(self)\\n', 2),
+    ('higgs_audio_v2/higgs_audio_v2_tokenizer.py', '                    torch.mps.empty_cache()\\n', 1),
 ):
-    name = 'vllm_omni/model_executor/models/higgs_audio_v3/' + filename
+    name = 'vllm_omni/model_executor/models/' + filename
     entry = records[name]
     path = Path(dist.locate_file(entry)).resolve()
     assert path.is_relative_to(root)

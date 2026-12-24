@@ -52,7 +52,7 @@ def installed_resources():
     verifier = runpy.run_path(str(PROJECT.parents[1] / "common_env" / "prepare_optimizations.py"))
     verifier["verify_patched_package"]("vllm-metal", package)
     verifier["verify_patched_package"]("vllm-metal-extensions")
-    verifier["verify_official_source"]("vllm-omni-metal", distribution("vllm-omni-metal"))
+    verifier["verify_patched_package"]("vllm-omni-metal", distribution("vllm-omni-metal"))
     resources = {}
     for entry in package.files or ():
         relative = Path(str(entry))

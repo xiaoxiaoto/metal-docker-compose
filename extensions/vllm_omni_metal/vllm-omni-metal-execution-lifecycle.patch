@@ -1,0 +1,160 @@
+diff --git a/vllm_omni_metal/diffusion/worker.py b/vllm_omni_metal/diffusion/worker.py
+index 75e9678..54c998e 100644
+--- a/vllm_omni_metal/diffusion/worker.py
++++ b/vllm_omni_metal/diffusion/worker.py
+@@ -1,12 +1,15 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """Reuse Omni's loader, scheduler, output transport and worker lifecycle."""
+ 
++import torch
+ from vllm_omni.diffusion.registry import initialize_model
+ from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+ from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+ 
+ from vllm_omni_metal.diffusion.config import validate_config
++from vllm_omni_metal.execution.autorelease import autorelease_pool
+ from vllm_omni_metal.execution.runtime import pipeline_runtime
++from vllm_omni_metal.platform import MetalOmniPlatform
+ from vllm_omni_metal.quantization.runtime import configure_model_quantization
+ 
+ 
+@@ -69,6 +72,36 @@ class MetalDiffusionModelRunner(DiffusionModelRunner):
+         configure_model_quantization(pipeline, self.od_config, runtime="mlx")
+         self.model_memory_usage = max(0, mx.get_active_memory() - before)
+ 
++    def _reclaim_mps_cache_if_torch(self) -> None:
++        if pipeline_runtime(self.od_config) == "torch" and torch.backends.mps.is_available():
++            MetalOmniPlatform.empty_cache()
++
++    def execute_model(self, req, kv_prefetch_job=None, diffusion_kv_metadata=None):
++        with autorelease_pool():
++            try:
++                return super().execute_model(
++                    req,
++                    kv_prefetch_job=kv_prefetch_job,
++                    diffusion_kv_metadata=diffusion_kv_metadata,
++                )
++            finally:
++                self._reclaim_mps_cache_if_torch()
++
++    def execute_model_batch(self, scheduler_output, od_config):
++        with autorelease_pool():
++            try:
++                return super().execute_model_batch(scheduler_output, od_config)
++            finally:
++                self._reclaim_mps_cache_if_torch()
++
++    def execute_stepwise(self, scheduler_output):
++        with autorelease_pool():
++            try:
++                return super().execute_stepwise(scheduler_output)
++            finally:
++                if not getattr(self, "state_cache", None):
++                    self._reclaim_mps_cache_if_torch()
++
+     def _sample_peak_memory_mb(self) -> float:
+         # shortcut: MPS has no peak allocator API; add telemetry when PyTorch exposes one.
+         return 0.0
+diff --git a/vllm_omni_metal/execution/autorelease.py b/vllm_omni_metal/execution/autorelease.py
+new file mode 100644
+index 0000000..b52b76d
+--- /dev/null
++++ b/vllm_omni_metal/execution/autorelease.py
+@@ -0,0 +1,49 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Objective-C autorelease pool scoping for long-running Metal/MPS worker loops."""
++
++from __future__ import annotations
++
++import ctypes
++import sys
++from collections.abc import Callable, Iterator
++from contextlib import contextmanager
++from functools import lru_cache
++from typing import Any
++
++
++@lru_cache(maxsize=1)
++def _objc_pool_hooks() -> tuple[Callable[[], Any], Callable[[Any], None]] | None:
++    if sys.platform != "darwin":
++        return None
++    try:
++        libobjc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
++        push = libobjc.objc_autoreleasePoolPush
++        push.argtypes = []
++        push.restype = ctypes.c_void_p
++        pop = libobjc.objc_autoreleasePoolPop
++        pop.argtypes = [ctypes.c_void_p]
++        pop.restype = None
++        return push, pop
++    except (OSError, AttributeError):
++        return None
++
++
++@contextmanager
++def autorelease_pool() -> Iterator[None]:
++    """Drain Objective-C/Metal objects autoreleased during an execution step.
++
++    PyTorch MPS operations executed inside Python worker threads that lack a
++    Cocoa run loop enqueue autoreleased Metal command buffers and contexts
++    onto the thread's root pool. Without an enclosing pool frame, those
++    objects accumulate linearly for the lifetime of the worker process.
++    """
++    hooks = _objc_pool_hooks()
++    if hooks is None:
++        yield
++        return
++    push, pop = hooks
++    token = push()
++    try:
++        yield
++    finally:
++        pop(token)
+diff --git a/vllm_omni_metal/native/runner.py b/vllm_omni_metal/native/runner.py
+index 92864d1..578f34e 100644
+--- a/vllm_omni_metal/native/runner.py
++++ b/vllm_omni_metal/native/runner.py
+@@ -25,8 +25,10 @@ from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
+ from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+ from vllm_omni.worker_v2.warmup import is_warmup_request
+ 
++from vllm_omni_metal.execution.autorelease import autorelease_pool
+ from vllm_omni_metal.native.attention import MetalAttentionMetadata
+ from vllm_omni_metal.native.compat import adapt_mps_capture_queries
++from vllm_omni_metal.platform import MetalOmniPlatform
+ from vllm_omni_metal.quantization.runtime import configure_model_quantization
+ 
+ 
+@@ -285,6 +287,8 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+                 if rid in self.requests:
+                     self.model_intermediate_buffer[rid] = payload
+                     self.requests[rid].additional_information_cpu = payload
++        if finished and not self.requests and self.device.type == "mps":
++            MetalOmniPlatform.empty_cache()
+ 
+     def _sampling_metadata(self, ids, vocab_size):
+         params = [self.requests[rid].sampling_params for rid in ids]
+@@ -362,6 +366,10 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+ 
+     @torch.inference_mode()
+     def execute_model(self, scheduler_output):
++        with autorelease_pool():
++            return self._execute_model_step(scheduler_output)
++
++    def _execute_model_step(self, scheduler_output):
+         self._update_states(scheduler_output)
+         ids = [rid for rid, count in scheduler_output.num_scheduled_tokens.items() if count > 0]
+         if not ids:
+diff --git a/vllm_omni_metal/native/worker.py b/vllm_omni_metal/native/worker.py
+index d03ad59..0e30c3c 100644
+--- a/vllm_omni_metal/native/worker.py
++++ b/vllm_omni_metal/native/worker.py
+@@ -90,6 +90,8 @@ class MetalNativeWorker(OmniWorkerMixin, WorkerBase):
+     def determine_available_memory(self):
+         gc.collect()
+         MetalOmniPlatform.synchronize()
++        if torch.backends.mps.is_available():
++            MetalOmniPlatform.empty_cache()
+         free, total = MetalOmniPlatform.get_device_memory()
+         requested = self.cache_config.kv_cache_memory_bytes
+         if requested is not None:

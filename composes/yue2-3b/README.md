@@ -3,14 +3,14 @@
 参考 [模型卡](https://huggingface.co/m-a-p/YuE2-3B) 和 `../higgs-tts-3/`。独立端口、服务和缓存，不修改 Higgs / H2O 或通用 Metal 后端。
 
 量化默认 `off`，仅接受 `off/dynamic`；dynamic 必须使用完整离线搜索批准的私有 profile，且 ANE off。旧 `manual-w8a16` 启动接口和手动授权不能用于 dynamic。
-根目录将本模型配置为 **dynamic，空闲300秒卸载**。每次根目录启动（包括默认/gateway/lifecycle）先安全停止所有依赖模型、删除历史共享环境和私有 overlay，再重建共享后端；停止失败不删除，构建失败不回退。`./start.sh yue2` 每次调用本目录 `./start.sh --prepare-only` 重建私有环境和 plist，首次推理才离线加载。权重、下载缓存、量化资产和日志保留；精度/量化参数以本次设置为准。详见[根目录重建合同](../../README.md#每次根目录启动前重建共享环境)。
+根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh yue2` 或 `./start.sh dynamic` 在冷态调用本目录 `./start.sh --prepare-only` 准备私有环境和 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存、量化资产和日志保留；精度/量化参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
 冷状态的聚合列表不含本模型，单模型身份查询返回503且不唤醒；先在根目录查看 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实音频请求，完成后再检查身份。首次请求在热推理预算之外另留最多600秒加载时间。动态请求只走统一入口，不直连8096；完整音频/流结束前不会启动空闲计时。
 
 ## 原生拓扑和版本
 
 - YuE2 是单阶段 `AR（semantic tokens）→ terminal NAR flow matching → VAE`，不是 Higgs 的 Talker → Code2Wav 双阶段，不能复用其 connector 或 codec 配置。
-- 共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，使用 `uv sync --locked` 非 editable 安装：vLLM / vllm-metal / Omni / Omni Metal `0.34.0`，Omni 固定 `06a28821a7f72bdb436c3df656b10f67fded0846`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `39d991905270d58ce92cb6bf2c5316151591268a`。共享准备不依赖相邻源码；官方联网预检不决定新 commit、不自动升级 main，MPS 与 `pip check` 等验证通过后才激活。每次根目录启动都重建共享环境，私有准备器仍保留自身源码流程与来源兼容门禁。不要混用历史 overlay 或桥接模块布局；详见[根目录合同](../../README.md)。
+- 共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，使用 `uv sync --locked` 非 editable 安装：vLLM / vllm-metal / Omni / Omni Metal `0.34.0`，Omni 固定 `06a28821a7f72bdb436c3df656b10f67fded0846`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `39d991905270d58ce92cb6bf2c5316151591268a`。共享准备不依赖相邻源码；官方联网预检不决定新 commit、不自动升级 main，MPS 与 `pip check` 等验证通过后才激活。共享后端指纹未变时默认复用，依赖变化或加 `--rebuild` 时安全重建；私有准备器仍保留自身源码流程与来源兼容门禁。不要混用历史 overlay 或桥接模块布局；详见[根目录合同](../../README.md)。
 - 私有准备器要求基础环境中 Omni 的 `direct_url.json` 指向官方 Git 仓库且包含完整 commit；来源或元数据不匹配、补丁不能应用时拒绝准备，不绕过检查。
 - vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` 与 `vllm-project/vllm-metal` 的 `d1447c4a539b86166ae85293d269fbdfada47753`（v0.34.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
 - checkpoint 的架构名是 `YuE2ForCausalLM`，profile 用 `hf_overrides.architectures: [Yue2ForCausalLM]` 选择 Omni 原生类，不执行 checkpoint remote code。

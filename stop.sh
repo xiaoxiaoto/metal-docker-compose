@@ -1,18 +1,24 @@
 #!/bin/bash
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
-if [ "$#" -gt 1 ]; then
-  echo "用法：./stop.sh [gateway|lifecycle|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all]" >&2
-  exit 1
+
+raw_targets=()
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      echo "用法：./stop.sh [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all]...（默认 gateway；dynamic 反向停止全部 7 个动态模型；lifecycle 拒绝中断在途请求）"
+      exit 0 ;;
+    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all)
+      raw_targets+=("$arg") ;;
+    *)
+      echo "未知服务：${arg}；运行 ./stop.sh --help 查看目标。" >&2
+      exit 1 ;;
+  esac
+done
+
+if [ "${#raw_targets[@]}" -eq 0 ]; then
+  raw_targets=(gateway)
 fi
-target="${1:-gateway}"
-case "$target" in
-  -h|--help)
-    echo "用法：./stop.sh [gateway|lifecycle|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all]（默认 gateway；lifecycle 拒绝中断在途请求）"
-    exit 0 ;;
-  gateway|lifecycle|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all) ;;
-  *) echo "未知服务：${target}；运行 ./stop.sh --help 查看目标。" >&2; exit 1 ;;
-esac
 
 stop_service() {
   if [ "$1" != gateway ]; then
@@ -42,13 +48,32 @@ stop_service() {
   esac
 }
 
-services=("$target")
-if [ "$target" = all ]; then
-  # Close the entry point first, then unload models in reverse startup order.
-  services=(gateway lifecycle wevisone seedvr2 qwenimage paddleocr moss yue2 higgs h2o)
-fi
+services=()
+add_service() {
+  local needle="$1" item
+  for item in "${services[@]+"${services[@]}"}"; do
+    [ "$item" = "$needle" ] && return 0
+  done
+  services+=("$needle")
+}
+
+for target in "${raw_targets[@]}"; do
+  case "$target" in
+    all)
+      # Close the entry point first, then unload models in reverse startup order.
+      for service in gateway lifecycle wevisone seedvr2 qwenimage paddleocr moss yue2 higgs h2o; do
+        add_service "$service"
+      done ;;
+    dynamic)
+      for service in wevisone seedvr2 qwenimage paddleocr moss yue2 higgs; do
+        add_service "$service"
+      done ;;
+    *) add_service "$target" ;;
+  esac
+done
+
 status=0
-for service in "${services[@]}"; do
+for service in "${services[@]+"${services[@]}"}"; do
   if stop_service "$service"; then
     echo "$service 已停止。"
   else

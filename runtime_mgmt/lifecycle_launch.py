@@ -18,6 +18,8 @@ from pathlib import Path
 LAUNCHCTL = "/bin/launchctl"
 COMMAND_TIMEOUT = 15.0
 STOP_TIMEOUT = 45.0
+MEMORY_WAIT_SECONDS = 10.0
+MEMORY_POLL_INTERVAL = 1.0
 
 
 class LaunchError(Exception):
@@ -172,42 +174,55 @@ def stop(service, path, port):
     raise LaunchError("停止等待超过 45 秒：任务仍注册或端口仍开放；未 kill 任何 PID")
 
 
-def require_resources(path, minimum_gib):
-    """Conservative free-memory estimate; never reclaim or alter system limits."""
+def _sample_available_memory():
+    memory = subprocess.run(
+        ["/usr/sbin/sysctl", "-n", "hw.memsize"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=COMMAND_TIMEOUT,
+        check=False,
+    )
+    pressure = subprocess.run(
+        ["/usr/bin/memory_pressure", "-Q"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=COMMAND_TIMEOUT,
+        check=False,
+        env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+    )
+    if memory.returncode != 0 or pressure.returncode != 0:
+        raise LaunchError("无法读取系统可用内存，拒绝冷启动")
+    total = int(memory.stdout.strip())
+    match = re.search(
+        rb"System-wide memory free percentage:\s*(\d+)%",
+        pressure.stdout,
+    )
+    if total <= 0 or match is None or not 0 <= int(match[1]) <= 100:
+        raise LaunchError("系统可用内存输出不可识别，拒绝冷启动")
+    return total * int(match[1]) // 100
+
+
+def require_resources(path, minimum_gib, memory_wait_seconds=MEMORY_WAIT_SECONDS):
+    """Conservative free-memory estimate with bounded transient retry; never reclaim or alter system limits."""
     try:
-        memory = subprocess.run(
-            ["/usr/sbin/sysctl", "-n", "hw.memsize"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=COMMAND_TIMEOUT,
-            check=False,
-        )
-        pressure = subprocess.run(
-            ["/usr/bin/memory_pressure", "-Q"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=COMMAND_TIMEOUT,
-            check=False,
-            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
-        )
-        if memory.returncode != 0 or pressure.returncode != 0:
-            raise LaunchError("无法读取系统可用内存，拒绝冷启动")
-        total = int(memory.stdout.strip())
-        match = re.search(
-            rb"System-wide memory free percentage:\s*(\d+)%",
-            pressure.stdout,
-        )
-        if total <= 0 or match is None or not 0 <= int(match[1]) <= 100:
-            raise LaunchError("系统可用内存输出不可识别，拒绝冷启动")
-        available = total * int(match[1]) // 100
-        if available < minimum_gib * 1024**3:
-            raise LaunchError(
-                f"冷启动需要至少 {minimum_gib:g} GiB 保守估计可用内存；不会停止其他模型"
-            )
         if shutil.disk_usage(path.parent).free < 2 * 1024**3:
             raise LaunchError("plist 所在磁盘可用空间不足 2 GiB，拒绝冷启动")
+        required = minimum_gib * 1024**3
+        deadline = time.monotonic() + max(0.0, float(memory_wait_seconds))
+        while True:
+            available = _sample_available_memory()
+            if available >= required:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LaunchError(
+                    f"冷启动需要至少 {minimum_gib:g} GiB 保守估计可用内存；不会停止其他模型"
+                )
+            time.sleep(min(MEMORY_POLL_INTERVAL, remaining))
+    except LaunchError:
+        raise
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         raise LaunchError("系统资源检查失败或超时，拒绝冷启动") from exc
 

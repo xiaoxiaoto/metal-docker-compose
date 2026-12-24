@@ -7,7 +7,7 @@ Apple Silicon 上运行上游原生 **QwenImage21Pipeline**，复用共享隔离
 - 对外 ID：**`qwen-image-2.1-turbo`**。下载仓库为 `Qwen/Qwen-Image-2.1-Turbo`，不把普通 Qwen-Image 示例中的模型名或 50 步参数照搬到本模型。
 - 单 generation pipeline，从 `model_index.json` 解析组件与采样；无需双阶段 Omni profile，不增加无需求的 `metal-deploy.yaml`。
 
-根目录将本模型配置为 **dynamic，空闲300秒卸载**。每次根目录启动（包括默认/gateway/lifecycle）先安全停止所有依赖模型、删除历史共享环境和私有 overlay，再重建共享后端；停止失败不删除，构建失败不回退。`./start.sh qwenimage` 每次调用本目录 `start.sh --prepare-only` 重建私有环境和 plist，首次推理才离线加载。权重、下载缓存、量化资产和日志保留；精度/量化参数以本次设置为准。详见[根目录重建合同](../../README.md#每次根目录启动前重建共享环境)。
+根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh qwenimage` 或 `./start.sh dynamic` 在冷态调用本目录 `start.sh --prepare-only` 准备私有环境和 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存、量化资产和日志保留；精度/量化参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
 冷模型不在聚合列表，单模型身份查询返回503且不唤醒；先查看根目录 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实文生图curl，完成后复查身份。冷请求另留最多600秒加载预算；不要旁路8099推理。动态启动额外要求至少36GiB保守空闲内存，不能为了常驻H2O而提高MPS水位或放宽门槛。
 

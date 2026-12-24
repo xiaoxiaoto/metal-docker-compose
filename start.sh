@@ -1,20 +1,45 @@
 #!/bin/bash
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
-if [ "$#" -gt 1 ]; then
-  echo "用法：./start.sh [gateway|lifecycle|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all]" >&2
-  exit 1
+
+rebuild=false
+raw_targets=()
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      echo "用法：./start.sh [--rebuild] [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all]..."
+      echo "默认 gateway；共享后端指纹未变时默认复用已验证环境并保留已有模型私有环境；加 --rebuild 强制安全停服重建；dynamic 准备全部 7 个动态模型（不含 h2o）。模式见 runtime_mgmt/model-lifecycle.json。"
+      exit 0 ;;
+    --rebuild)
+      rebuild=true ;;
+    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all)
+      raw_targets+=("$arg") ;;
+    *)
+      echo "未知参数或服务：${arg}；运行 ./start.sh --help 查看用法。" >&2
+      exit 1 ;;
+  esac
+done
+
+if [ "${#raw_targets[@]}" -eq 0 ]; then
+  raw_targets=(gateway)
 fi
-target="${1:-gateway}"
-case "$target" in
-  -h|--help)
-    echo "用法：./start.sh [gateway|lifecycle|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all]（默认 gateway；模式见 runtime_mgmt/model-lifecycle.json）"
-    exit 0 ;;
-  gateway|lifecycle|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all) ;;
-  *) echo "未知服务：${target}；运行 ./start.sh --help 查看目标。" >&2; exit 1 ;;
-esac
+
+targets=()
+has_target() {
+  local needle="$1" item
+  for item in "${targets[@]+"${targets[@]}"}"; do
+    [ "$item" = "$needle" ] && return 0
+  done
+  return 1
+}
+for t in "${raw_targets[@]}"; do
+  if ! has_target "$t"; then
+    targets+=("$t")
+  fi
+done
+
 # H2O 由用户手动下载；缺少新版发布时不触发共享后端升级或启动其他服务。
-if [ "$target" = h2o ] || [ "$target" = all ]; then
+if has_target h2o || has_target all; then
   python3 ./composes/h2o-lightning-4b/prepare.py --check-model >/dev/null
 fi
 commands=(docker curl launchctl python3)
@@ -24,15 +49,21 @@ done
 docker info >/dev/null
 docker compose config --quiet
 python3 -I ./runtime_mgmt/lifecycle_control.py validate
-# Every explicit root start rebuilds the shared backend, including gateway/lifecycle.
-backend="$(python3 -I ./common_env/prepare_backend.py)"
+
+# Fingerprint-matched verified runtimes are reused by default to preserve other models' overlays;
+# pass --rebuild (or update pinned backend sources) to safely drain, clean, and rebuild from scratch.
+backend_args=()
+if [ "$rebuild" = true ]; then
+  backend_args=(--rebuild)
+fi
+backend="$(python3 -I ./common_env/prepare_backend.py "${backend_args[@]+"${backend_args[@]}"}")"
 export VLLM_BACKEND_PYTHON="$backend/bin/python"
 python3 -I ./runtime_mgmt/lifecycle_control.py start
-if [ "$target" = lifecycle ]; then
+if [ "${#targets[@]}" -eq 1 ] && [ "${targets[0]}" = lifecycle ]; then
   python3 -I ./runtime_mgmt/lifecycle_control.py status
   exit 0
 fi
-if [ "$target" = gateway ] || [ "$target" = wevisone ] || [ "$target" = all ] || \
+if [ "$rebuild" = true ] || has_target gateway || has_target wevisone || has_target all || \
     [ -z "$(docker compose ps --status running --quiet gateway)" ] || \
     ! curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1/health >/dev/null; then
   docker compose build
@@ -52,7 +83,7 @@ echo "总代理已启动：http://127.0.0.1/v1/。"
 models=()
 dynamic_models=()
 start_model() {
-  local name="$1" directory label model port
+  local name="$1" directory label model port plist
   case "$name" in
     h2o)
       directory=h2o-lightning-4b; label=com.local.h2o-lightning-vllm
@@ -80,10 +111,20 @@ start_model() {
       model=wevisone-vl-4b; port=8101 ;;
   esac
   local deployment="composes/$directory"
+  plist="$HOME/Library/Application Support/$directory/$label.plist"
   if [ "$(python3 -I ./runtime_mgmt/lifecycle_control.py mode "$model")" = dynamic ]; then
-    # Every explicit model start rebuilds the backend and its dependent overlays.
-    # Regenerate the selected deployment before validating its cold-start contract.
-    echo "$name 重新准备模型私有环境和启动配置；完成后保持冷状态。"
+    if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
+      if ! curl --connect-timeout 1 --max-time 5 -fsS "http://127.0.0.1:$port/health" >/dev/null; then
+        echo "$name 任务已注册但尚未就绪；请检查日志，必要时先运行 ./stop.sh $name。" >&2
+        return 1
+      fi
+      python3 -I ./runtime_mgmt/lifecycle_control.py check-dynamic "$model"
+      python3 -I ./common_env/check_versions.py --omni --plist "$plist"
+      dynamic_models+=("$model")
+      echo "$name 已处于运行状态且与当前后端一致，跳过重准备（不中断在途请求）。"
+      return
+    fi
+    echo "$name 准备模型私有环境和启动配置；完成后保持冷状态。"
     "./$deployment/start.sh" --prepare-only
     python3 -I ./runtime_mgmt/lifecycle_control.py check-dynamic "$model"
     dynamic_models+=("$model")
@@ -95,7 +136,7 @@ start_model() {
       echo "$name 任务已注册但尚未就绪；请检查日志，必要时先运行 ./$deployment/stop.sh。" >&2
       return 1
     fi
-    python3 -I ./common_env/check_versions.py --omni --plist "$HOME/Library/Application Support/$directory/$label.plist"
+    python3 -I ./common_env/check_versions.py --omni --plist "$plist"
     echo "$name 已运行，跳过重复加载。"
   else
     echo "启动 ${name}……"
@@ -113,15 +154,35 @@ start_model() {
   echo "$name 后端已就绪，等待最终统一入口校验。"
 }
 
-case "$target" in
-  all)
-    echo "按 runtime_mgmt/model-lifecycle.json 依次部署目标：resident加载，dynamic缺少部署时自动准备；任一步失败停止后续目标。"
-    for service in h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone; do
-      start_model "$service"
-    done ;;
-  gateway) ;;
-  *) start_model "$target" ;;
-esac
+ordered_models=()
+add_model() {
+  local needle="$1" item
+  for item in "${ordered_models[@]+"${ordered_models[@]}"}"; do
+    [ "$item" = "$needle" ] && return 0
+  done
+  ordered_models+=("$needle")
+}
+
+for target in "${targets[@]}"; do
+  case "$target" in
+    all)
+      echo "按 runtime_mgmt/model-lifecycle.json 依次部署目标：resident 加载，dynamic 准备私有环境与配置；任一步失败停止后续目标。"
+      for service in h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone; do
+        add_model "$service"
+      done ;;
+    dynamic)
+      echo "按顺序准备全部 7 个 dynamic 模型（跳过常驻 h2o）；任一步失败停止后续目标。"
+      for service in higgs yue2 moss paddleocr qwenimage seedvr2 wevisone; do
+        add_model "$service"
+      done ;;
+    gateway|lifecycle) ;;
+    *) add_model "$target" ;;
+  esac
+done
+
+for service in "${ordered_models[@]+"${ordered_models[@]}"}"; do
+  start_model "$service"
+done
 
 if [ "${#models[@]}" -gt 0 ]; then
   if ! curl --connect-timeout 2 --max-time 10 -fsS http://127.0.0.1/v1/models | python3 -c '
