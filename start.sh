@@ -7,12 +7,12 @@ raw_targets=()
 for arg in "$@"; do
   case "$arg" in
     -h|--help)
-      echo "用法：./start.sh [--rebuild] [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|all]..."
+      echo "用法：./start.sh [--rebuild] [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|vidudirector|all]..."
       echo "默认 gateway；共享后端指纹未变时默认复用已验证环境并保留已有模型私有环境；加 --rebuild 强制安全停服重建；dynamic 准备全部 11 个动态模型。模式见 runtime_mgmt/model-lifecycle.json。"
       exit 0 ;;
     --rebuild)
       rebuild=true ;;
-    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|all)
+    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|vidudirector|all)
       raw_targets+=("$arg") ;;
     *)
       echo "未知参数或服务：${arg}；运行 ./start.sh --help 查看用法。" >&2
@@ -48,6 +48,7 @@ for command in "${commands[@]}"; do
 done
 docker info >/dev/null
 docker compose config --quiet
+docker compose -f ./composes/vidu-s3-director/docker-compose.yml config --quiet
 python3 -I ./runtime_mgmt/lifecycle_control.py validate
 
 # Fingerprint-matched verified runtimes are reused by default to preserve other models' overlays;
@@ -61,6 +62,13 @@ export VLLM_BACKEND_PYTHON="$backend/bin/python"
 python3 -I ./runtime_mgmt/lifecycle_control.py start
 if [ "${#targets[@]}" -eq 1 ] && [ "${targets[0]}" = lifecycle ]; then
   python3 -I ./runtime_mgmt/lifecycle_control.py status
+  exit 0
+fi
+if [ "$rebuild" = true ] || has_target gateway || has_target vidudirector || has_target viduavatar || has_target viduediting || has_target dynamic || has_target all || \
+    ! curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:9013/health >/dev/null; then
+  ./composes/vidu-s3-director/start.sh
+fi
+if [ "${#targets[@]}" -eq 1 ] && [ "${targets[0]}" = vidudirector ]; then
   exit 0
 fi
 if [ "$rebuild" = true ] || has_target gateway || has_target wevisone || has_target minicpm5 || has_target viduavatar || has_target viduediting || has_target all || \
@@ -192,7 +200,7 @@ for target in "${targets[@]}"; do
       for service in h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone minicpm5 viduavatar viduediting; do
         add_model "$service"
       done ;;
-    gateway|lifecycle) ;;
+    gateway|lifecycle|vidudirector) ;;
     *) add_model "$target" ;;
   esac
 done

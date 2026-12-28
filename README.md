@@ -18,8 +18,8 @@
 | `seedvr2` | SeedVR2 7B FP16，Omni + Omni Metal，`9008` |
 | `wevisone-vl-4b` | WeVisOne-VL-4B vLLM + Metal，`9009`（7 个 `wevisone_task` 任务，含分割与抠图） |
 | `minicpm5-15b-a2.5b` | MiniCPM5-15B-A2.5B (+ DSpark) vLLM + Metal，`9010` |
-| `vidu-s3-avatar-mini` | Vidu-S3 Avatar Mini 原生 MLX + MPS 常驻加速，`9011` |
-| `vidu-s3-editing-mini` | Vidu-S3 Editing Mini 原生 MLX + MPS 常驻加速，`9012` |
+| `vidu-s3-avatar-mini` | Vidu-S3 Avatar Mini 原生 MLX + MPS 常驻加速，`9011`（经 `9013` Director Sidecar 透明提示词增强） |
+| `vidu-s3-editing-mini` | Vidu-S3 Editing Mini 原生 MLX + MPS 常驻加速，`9012`（经 `9013` Director Sidecar 透明提示词增强） |
 
 `GET /v1/models` 不需要 `model` 参数，并行查询十一个后端，只列出实际返回且与路由配置匹配的模型；后端不可达、超时或响应异常时跳过并记录日志，全部不可用时返回空列表。每个模型保留后端的 `id`、`object`、`created`、`owned_by`，不暴露本地模型路径。带 `?model=...` 的旧查询仍按模型转发，用于单后端身份检查。
 
@@ -171,8 +171,9 @@ python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户�
 ./start.sh seedvr2     # 准备动态 SeedVR2；不加载权重
 ./start.sh wevisone    # 准备动态 WeVisOne-VL-4B
 ./start.sh minicpm5    # 准备动态 MiniCPM5-15B-A2.5B (+ DSpark)
-./start.sh viduavatar  # 准备动态 Vidu-S3 Avatar Mini
-./start.sh viduediting # 准备动态 Vidu-S3 Editing Mini
+./start.sh viduavatar  # 准备动态 Vidu-S3 Avatar Mini（并拉起 9013 Director Sidecar）
+./start.sh viduediting # 准备动态 Vidu-S3 Editing Mini（并拉起 9013 Director Sidecar）
+./start.sh vidudirector # 仅启动/更新 Vidu-S3 Director 提示词增强 Sidecar（9013）
 ./start.sh all         # 按顺序准备全部 11 个动态目标
 ./start.sh lifecycle   # 仅启动/校验生命周期管理器
 ./start.sh --rebuild dynamic  # 强制安全停服、清理历史环境并重建共享后端后再准备全部动态模型
@@ -195,6 +196,7 @@ python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户�
 ./stop.sh minicpm5     # 只停止 MiniCPM5-15B-A2.5B
 ./stop.sh viduavatar   # 只停止 Vidu-S3 Avatar Mini
 ./stop.sh viduediting  # 只停止 Vidu-S3 Editing Mini
+./stop.sh vidudirector # 只停止 Vidu-S3 Director Sidecar（9013）
 ./stop.sh lifecycle    # 安全停止管理器；有在途请求则拒绝
 ./stop.sh all          # 停止总代理、管理器及全部模型
 ./stop.sh --help

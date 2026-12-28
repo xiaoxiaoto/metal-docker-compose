@@ -1,0 +1,44 @@
+name: vidu-s3-director
+
+services:
+  vidu-s3-director:
+    build: .
+    image: local/vidu-s3-director:local
+    container_name: vidu-s3-director
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9013:9013"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      VIDU_LIFECYCLE_URL: http://host.docker.internal:9000
+      # L1: 可选外部 OpenAI 兼容 / DashScope VLM API（留空时自动降级到 L2 本机 vLLM）
+      VIDU_DIRECTOR_API_BASE: ${VIDU_DIRECTOR_API_BASE:-}
+      VIDU_DIRECTOR_API_KEY: ${VIDU_DIRECTOR_API_KEY:-}
+      VIDU_DIRECTOR_MODEL: ${VIDU_DIRECTOR_MODEL:-qwen-vl-max}
+      VIDU_DIRECTOR_VISION: ${VIDU_DIRECTOR_VISION:-true}
+      VIDU_DIRECTOR_EXTERNAL_TIMEOUT: ${VIDU_DIRECTOR_EXTERNAL_TIMEOUT:-60}
+      # L2: 本机 vLLM 自动回退（默认 minicpm5-15b-a2.5b；改写后自动 /_lifecycle/unload 释放内存）
+      VIDU_DIRECTOR_LOCAL_ENABLED: ${VIDU_DIRECTOR_LOCAL_ENABLED:-true}
+      VIDU_DIRECTOR_LOCAL_MODEL: ${VIDU_DIRECTOR_LOCAL_MODEL:-minicpm5-15b-a2.5b}
+      VIDU_DIRECTOR_LOCAL_TIMEOUT: ${VIDU_DIRECTOR_LOCAL_TIMEOUT:-180}
+      VIDU_DIRECTOR_LOCAL_AUTO_UNLOAD: ${VIDU_DIRECTOR_LOCAL_AUTO_UNLOAD:-true}
+      VIDU_DIRECTOR_LOCAL_SWAP: ${VIDU_DIRECTOR_LOCAL_SWAP:-false}
+      VIDU_DIRECTOR_LOCAL_SKIP_ON_ERROR: ${VIDU_DIRECTOR_LOCAL_SKIP_ON_ERROR:-true}
+      VIDU_DIRECTOR_LOCAL_UNLOAD_WAIT: ${VIDU_DIRECTOR_LOCAL_UNLOAD_WAIT:-20}
+      # 内化视频质量门禁与自愈重生（仅作用于 /v1/videos/sync；/v1/videos/stream 保持零缓冲流式）
+      VIDU_DIRECTOR_QUALITY_GATE: ${VIDU_DIRECTOR_QUALITY_GATE:-true}
+      VIDU_DIRECTOR_QUALITY_MAX_RETRIES: ${VIDU_DIRECTOR_QUALITY_MAX_RETRIES:-2}
+      VIDU_DIRECTOR_QUALITY_STRICT: ${VIDU_DIRECTOR_QUALITY_STRICT:-false}
+      VIDU_DIRECTOR_UPSTREAM_TIMEOUT: ${VIDU_DIRECTOR_UPSTREAM_TIMEOUT:-4200}
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9013/health', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

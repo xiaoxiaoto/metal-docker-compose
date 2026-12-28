@@ -6,9 +6,9 @@ raw_targets=()
 for arg in "$@"; do
   case "$arg" in
     -h|--help)
-      echo "用法：./stop.sh [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|all]...（默认 gateway；dynamic 反向停止全部 11 个动态模型；lifecycle 拒绝中断在途请求）"
+      echo "用法：./stop.sh [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|vidudirector|all]...（默认 gateway；dynamic 反向停止全部 11 个动态模型；lifecycle 拒绝中断在途请求）"
       exit 0 ;;
-    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|all)
+    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|vidudirector|all)
       raw_targets+=("$arg") ;;
     *)
       echo "未知服务：${arg}；运行 ./stop.sh --help 查看目标。" >&2
@@ -21,11 +21,11 @@ if [ "${#raw_targets[@]}" -eq 0 ]; then
 fi
 
 stop_service() {
-  if [ "$1" != gateway ]; then
+  if [ "$1" != gateway ] && [ "$1" != vidudirector ]; then
     command -v launchctl >/dev/null || { echo "缺少命令：launchctl" >&2; return 1; }
   fi
   case "$1" in
-    gateway|lifecycle) ;;
+    gateway|lifecycle|vidudirector) ;;
     *)
       if python3 -I ./runtime_mgmt/lifecycle_control.py unload "$1"; then
         return 0
@@ -36,6 +36,7 @@ stop_service() {
   esac
   case "$1" in
     gateway) docker compose down ;;
+    vidudirector) ./composes/vidu-s3-director/stop.sh ;;
     lifecycle) python3 -I ./runtime_mgmt/lifecycle_control.py stop ;;
     h2o) ./composes/h2o-lightning-4b/stop.sh ;;
     higgs) ./composes/higgs-tts-3/stop.sh ;;
@@ -64,7 +65,7 @@ for target in "${raw_targets[@]}"; do
   case "$target" in
     all)
       # Close the entry point first, then unload models in reverse startup order.
-      for service in gateway lifecycle viduediting viduavatar minicpm5 wevisone seedvr2 qwenimage paddleocr moss yue2 higgs h2o; do
+      for service in gateway vidudirector lifecycle viduediting viduavatar minicpm5 wevisone seedvr2 qwenimage paddleocr moss yue2 higgs h2o; do
         add_service "$service"
       done ;;
     dynamic)

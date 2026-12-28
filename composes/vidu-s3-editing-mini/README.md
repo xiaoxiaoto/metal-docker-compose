@@ -30,7 +30,7 @@
 - plist 路径：`~/Library/Application Support/vidu-s3-editing-mini/com.local.vidu-s3-editing-mini-metal.plist`。
 - 日志路径：`~/Library/Logs/vidu-s3-editing-mini-metal.log` 与 `vidu-s3-editing-mini-metal.error.log`。
 - 推理流水线（默认 `METAL_QUANTIZATION=off`）：按需执行 `T5GemmaTextEncoder`（仅未命中单段 `_prompt_cache` 时在短生命周期独立子进程中执行并退出，避免进程内存压缩页滞留；可用内存 `< 22 GiB` 时自动卸载常驻 Backbone 与 LightVAE）→ `LightVAE` 源视频与参考图编码 → 常驻 `ViduS3EditingMLXBackbone` + 常驻 `LightVAE BF16` 流式解码（`refiner=false` 默认跳过 Refiner；显式 `refiner=true` 仅在 `/v1/videos/sync` 上串行加载 Refiner INT8 完成 2× 精修并释放）。
-- 提示词规范化：普通单句提示词自动按上游 SFT 合同规范化为 6 段式 Editing S3 Markdown 提示词（含 `<Video1>`、参考图 `<ImageN>` 与 `# Frame Overlays` 声明）；已包含 `# Multimodal Input Description` 的结构化提示词及 JSON 对象保持原样。
+- 提示词规范化与 Director Sidecar：经统一入口请求时，前置轻量 Sidecar [`vidu-s3-director`](../vidu-s3-director/README.md)（`127.0.0.1:9013`）会在唤醒本模型前自动将普通自然语言按上游 `s3-editing-prompt-writing` 契约改写为统一 6 段式英文 Markdown 编辑提示词（含 `<Video1>`、参考图 `<ImageN>` 与保真声明），支持外部 OpenAI 兼容 VLM → 本机 `minicpm5-15b-a2.5b`（用完自动 `/_lifecycle/unload` 释放内存）→ 内置确定性规则三级回退，并在响应头返回 `X-Vidu-Director`；已包含 `# Multimodal Input Description` 的结构化提示词及 JSON 对象保持原样直通。
 - 性能与内存遥测：`/health` JSON 及推理响应头返回 `X-Vidu-Engine`、`X-Vidu-Resolution`、`X-Vidu-Steps`、`X-Vidu-Refiner`、`X-Vidu-TeaCache`、`X-Vidu-MLX-Active-MiB` 与 `X-Vidu-MPS-Allocated-MiB`；`/v1/videos/sync` 另返回 `X-Vidu-Chunk-Ms-Median`、`X-Vidu-RTF` 与 `X-Vidu-TTFF-Ms`。
 
 ## 接口参数
