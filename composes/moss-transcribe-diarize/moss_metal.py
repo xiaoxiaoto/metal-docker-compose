@@ -79,9 +79,13 @@ class MossAdapter(STTRuntimeAdapter):
             )[0]
             mx.eval(encoded)
             features.append(encoded)
-        result = mx.concatenate(features, axis=1)
-        features.clear()
-        mx.eval(result)
+        if len(features) == 1:
+            result = features[0]
+            features.clear()
+        else:
+            result = mx.concatenate(features, axis=1)
+            features.clear()
+            mx.eval(result)
         if not bool(mx.all(mx.isfinite(result)).item()):
             raise ValueError("MOSS encoder emitted non-finite features")
         return result

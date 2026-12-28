@@ -23,8 +23,8 @@ if launchctl print "$SERVICE" >/dev/null 2>&1; then
   echo "PaddleOCR-VL-1.8 任务已注册；不重载或停止现有任务，请先检查日志，必要时 ./stop.sh。" >&2
   exit 1
 fi
-if lsof -nP -iTCP:8098 -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "8098 端口已占用；不停止其他进程。" >&2
+if lsof -nP -iTCP:9006 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "9006 端口已占用；不停止其他进程。" >&2
   exit 1
 fi
 workdir="$(mktemp -d)"
@@ -71,7 +71,7 @@ config = {
     'Label': 'com.local.paddleocr-vl-metal',
     # 官方 recipe 的 prefix/processor cache 策略不变；单图、单请求、有限 KV 预算。
     'ProgramArguments': [cli, 'serve', directory, '--served-model-name', name,
-        '--trust-remote-code', '--host', '127.0.0.1', '--port', '8098',
+        '--trust-remote-code', '--host', '127.0.0.1', '--port', '9006',
         '--dtype', 'bfloat16', '--max-model-len', '8192', '--max-num-seqs', '1',
         '--max-num-batched-tokens', '8192', '--gpu-memory-utilization', '0.15',
         '--enforce-eager', '--no-async-scheduling', '--no-enable-prefix-caching',
@@ -106,7 +106,7 @@ launchctl bootstrap "$DOMAIN" "$PLIST"
 started=true
 echo "等待 vLLM + vLLM Metal PaddleOCR-VL-1.8 加载（最多 10 分钟）……"
 deadline=$((SECONDS + 600))
-until curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:8098/health >/dev/null 2>&1; do
+until curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:9006/health >/dev/null 2>&1; do
   if ! state="$(launchctl print "$SERVICE" 2>/dev/null)"; then
     echo "模型任务已卸载，请检查日志。" >&2
     exit 1
@@ -118,5 +118,5 @@ until curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:8098/health >/
   if [ "$SECONDS" -ge "$deadline" ]; then echo "模型服务未就绪。" >&2; exit 1; fi
   sleep 2
 done
-curl --connect-timeout 5 --max-time 10 -fsS http://127.0.0.1:8098/v1/models | "$python" -c 'import json,sys; assert any(m.get("id")==sys.argv[1] for m in json.load(sys.stdin).get("data",[])), "端口不是预期模型"' "$model_name"
-echo "模型 $model_name 已启动：127.0.0.1:8098；统一接口：http://127.0.0.1/v1/chat/completions（需启动/更新根目录总代理）。"
+curl --connect-timeout 5 --max-time 10 -fsS http://127.0.0.1:9006/v1/models | "$python" -c 'import json,sys; assert any(m.get("id")==sys.argv[1] for m in json.load(sys.stdin).get("data",[])), "端口不是预期模型"' "$model_name"
+echo "模型 $model_name 已启动：127.0.0.1:9006；统一接口：http://127.0.0.1/v1/chat/completions（需启动/更新根目录总代理）。"

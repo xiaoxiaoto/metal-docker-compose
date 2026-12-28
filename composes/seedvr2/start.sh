@@ -28,8 +28,8 @@ PLIST="$HOME/Library/Application Support/seedvr2/com.local.seedvr2-metal.plist"
 if launchctl print "$SERVICE" >/dev/null 2>&1; then
   echo 'SeedVR2 任务已注册；不卸载现有任务，请检查日志或先 ./stop.sh。' >&2; exit 1
 fi
-if lsof -nP -iTCP:8100 -sTCP:LISTEN >/dev/null 2>&1; then
-  echo '8100 端口已占用；不终止其他进程。' >&2; exit 1
+if lsof -nP -iTCP:9008 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo '9008 端口已占用；不终止其他进程。' >&2; exit 1
 fi
 if [ -z "${VLLM_BACKEND_PYTHON:-}" ]; then
   backend="$(python3 ../../common_env/prepare_backend.py)"
@@ -89,7 +89,7 @@ if unsupported:
 config = {
     'Label': 'com.local.seedvr2-metal',
     'ProgramArguments': [cli, 'serve', directory, '--omni', '--served-model-name', name,
-        '--model-class-name', 'SeedVR2Pipeline', '--host', '127.0.0.1', '--port', '8100',
+        '--model-class-name', 'SeedVR2Pipeline', '--host', '127.0.0.1', '--port', '9008',
         '--dtype', 'float16', '--enforce-eager', '--num-gpus', '1',
         '--distributed-executor-backend', 'uni', '--diffusion-attention-backend', 'TORCH_SDPA',
         '--vae-use-tiling'],
@@ -124,7 +124,7 @@ launchctl bootstrap "$DOMAIN" "$PLIST"
 started=true
 echo '等待 SeedVR2 原生 Omni + Metal pipeline（最多 1800 秒）……'
 deadline=$((SECONDS + 1800))
-until curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:8100/health >/dev/null 2>&1; do
+until curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:9008/health >/dev/null 2>&1; do
   if ! state="$(launchctl print "$SERVICE" 2>/dev/null)"; then
     echo '模型任务已卸载，请检查日志。' >&2; exit 1
   fi
@@ -134,5 +134,5 @@ until curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:8100/health >/
   if [ "$SECONDS" -ge "$deadline" ]; then echo '模型服务未就绪。' >&2; exit 1; fi
   sleep 2
 done
-curl --connect-timeout 5 --max-time 10 -fsS http://127.0.0.1:8100/v1/models | "$python" -c 'import json,sys; assert any(m.get("id")==sys.argv[1] for m in json.load(sys.stdin).get("data",[])), "8100 不是预期模型"' "$model_name"
-echo "seedvr2 已启动：127.0.0.1:8100；量化模式=${METAL_QUANTIZATION:-off}（实际批准/选中位宽查看加载日志）；图片/短视频仍需真实HTTP验收。"
+curl --connect-timeout 5 --max-time 10 -fsS http://127.0.0.1:9008/v1/models | "$python" -c 'import json,sys; assert any(m.get("id")==sys.argv[1] for m in json.load(sys.stdin).get("data",[])), "9008 不是预期模型"' "$model_name"
+echo "seedvr2 已启动：127.0.0.1:9008；量化模式=${METAL_QUANTIZATION:-off}（实际批准/选中位宽查看加载日志）；图片/短视频仍需真实HTTP验收。"

@@ -3,7 +3,7 @@
 本目录提供 Apple Silicon 单 MPS 的原生 `SeedVR2Pipeline` 部署代码，规范模型 ID 为 `seedvr2`，提供图片超分与短视频修复入口。健康检查成功不能替代真实推理验收。
 根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh seedvr2` 或 `./start.sh dynamic` 在冷态调用本目录 `start.sh --prepare-only` 准备私有环境和 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存、量化资产和日志保留；FP16/量化参数以本次设置为准，准备成功不等于真实推理通过。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
-冷状态的聚合列表不含本模型，单模型查询返回503且不唤醒；先查看根目录 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实图片/视频curl，完成后复查身份。冷请求在热推理预算之外另留最多1800秒加载预算；不旁路8100推理。动态启动额外要求至少24GiB保守空闲内存，不提高MPS水位。
+冷状态的聚合列表不含本模型，单模型查询返回503且不唤醒；先查看根目录 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实图片/视频curl，完成后复查身份。冷请求在热推理预算之外另留最多1800秒加载预算；不旁路9008推理。动态启动额外要求至少24GiB保守空闲内存，不提高MPS水位。
 
 
 ## 固定模型与安全边界
@@ -32,7 +32,7 @@ vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-projec
 
 可单独执行 `composes/seedvr2/start.sh --prepare-only`，优化仅通过公共 `METAL_*` 环境变量配置。准备模式复用完整流程，在原子写入 plist 并通过 `plutil -lint` 后退出，不 bootstrap 或停止已有 worker；已注册任务和端口冲突仍拒绝，非法参数非零退出。无参数直接运行本目录 `start.sh` 仍准备并加载模型。
 
-`start.sh` 先校验共享 `VLLM_BACKEND_PYTHON` 和资源，再准备私有 runtime 与权重；CLI 使用私有 `overlay/bin/vllm-omni`，但 `VLLM_BACKEND_PYTHON` 仍指向共享基础环境。launchctl label 为 `com.local.seedvr2-metal`，监听 `127.0.0.1:8100`；plist 位于 `~/Library/Application Support/seedvr2/`，日志为 `~/Library/Logs/seedvr2-metal.log` 和 `seedvr2-metal.error.log`。不是登录自启项。
+`start.sh` 先校验共享 `VLLM_BACKEND_PYTHON` 和资源，再准备私有 runtime 与权重；CLI 使用私有 `overlay/bin/vllm-omni`，但 `VLLM_BACKEND_PYTHON` 仍指向共享基础环境。launchctl label 为 `com.local.seedvr2-metal`，监听 `127.0.0.1:9008`；plist 位于 `~/Library/Application Support/seedvr2/`，日志为 `~/Library/Logs/seedvr2-metal.log` 和 `seedvr2-metal.error.log`。不是登录自启项。
 
 未提供 `VLLM_BACKEND_PYTHON` 时，本目录启动脚本调用共享准备器，联网预检后安全停用全部依赖模型、删除历史环境并重建。`--prepare-only` 本身不 bootstrap 或加载真实模型，不接管已注册的本模型任务；停止失败或残留 worker 会阻止环境删除。
 

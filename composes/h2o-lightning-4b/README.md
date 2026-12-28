@@ -61,7 +61,7 @@ python3 composes/h2o-lightning-4b/prepare.py --check-model
 
 ## 运行合同与启停
 
-需要 Apple Silicon、macOS ≥ 15、Python ≥ 3.11（根控制脚本与启动引导）、Docker Desktop 和 uv 托管的 Python `>=3.12,<3.13` 共享后端。共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，使用 `uv sync --locked` 非 editable 安装；vLLM/Metal/Omni/Omni Metal 均为 `0.34.0`，Omni 固定 `06a28821a7f72bdb436c3df656b10f67fded0846`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `39d991905270d58ce92cb6bf2c5316151591268a`，不依赖相邻源码。保留官方联网预检，不随 main 自动升级，MPS 与 `pip check` 等验证通过后才激活；私有补丁 wheel 流程不变，详见[根目录合同](../../README.md)。规范 ID 为 **`h2o-lightning-4b`**，原生 vLLM Metal 本机端口 `8000`、官方 shim `127.0.0.1:8740`、统一入口 `http://127.0.0.1/v1/`。
+需要 Apple Silicon、macOS ≥ 15、Python ≥ 3.11（根控制脚本与启动引导）、Docker Desktop 和 uv 托管的 Python `>=3.12,<3.13` 共享后端。共享依赖仅由根目录 [`pyproject.toml`](../../pyproject.toml) / [`uv.lock`](../../uv.lock) 声明，使用 `uv sync --locked` 非 editable 安装；vLLM/Metal/Omni/Omni Metal 均为 `0.34.0`，Omni 固定 `06a28821a7f72bdb436c3df656b10f67fded0846`，Omni Metal 来自 `https://github.com/xiaoxiaoto/vllm-omni-metal.git` 的 `39d991905270d58ce92cb6bf2c5316151591268a`，不依赖相邻源码。保留官方联网预检，不随 main 自动升级，MPS 与 `pip check` 等验证通过后才激活；私有补丁 wheel 流程不变，详见[根目录合同](../../README.md)。规范 ID 为 **`h2o-lightning-4b`**，原生 vLLM Metal 本机端口 `9001`、官方 shim `127.0.0.1:9002`、统一入口 `http://127.0.0.1/v1/`。
 
 vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-project/vllm` 的 `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` 与 `vllm-project/vllm-metal` 的 `d1447c4a539b86166ae85293d269fbdfada47753`（v0.34.0）；由 uv 隔离构建非 editable wheel，不使用官方预编译 wheel。vLLM 的 CPU 编译形态只是 Metal 插件底座，不代表模型 CPU fallback。
 

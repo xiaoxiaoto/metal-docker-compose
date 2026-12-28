@@ -30,6 +30,9 @@ SERVICES = {
     "qwenimage": "com.local.qwen-image-2.1-turbo-metal",
     "seedvr2": "com.local.seedvr2-metal",
     "wevisone": "com.local.wevisone-vl-4b-metal",
+    "minicpm5": "com.local.minicpm5-15b-a2.5b-metal",
+    "viduavatar": "com.local.vidu-s3-avatar-mini-metal",
+    "viduediting": "com.local.vidu-s3-editing-mini-metal",
 }
 
 

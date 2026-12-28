@@ -25,8 +25,8 @@ if launchctl print "$SERVICE" >/dev/null 2>&1; then
   echo "MOSS 任务已注册；请先 ./stop.sh。" >&2
   exit 1
 fi
-if lsof -nP -iTCP:8097 -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "8097 端口已占用；不停止其他进程。" >&2
+if lsof -nP -iTCP:9005 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "9005 端口已占用；不停止其他进程。" >&2
   exit 1
 fi
 workdir="$(mktemp -d)"
@@ -76,7 +76,7 @@ config = {
     'Label': 'com.local.moss-transcribe-diarize-metal',
     'ProgramArguments': [cli, 'serve', directory,
         '--served-model-name', name,
-        '--trust-remote-code', '--host', '127.0.0.1', '--port', '8097',
+        '--trust-remote-code', '--host', '127.0.0.1', '--port', '9005',
         '--dtype', 'bfloat16', '--max-model-len', '8192', '--max-num-seqs', '1',
         '--enforce-eager', '--no-enable-prefix-caching', '--no-enable-chunked-prefill',
         '--no-async-scheduling', '--mm-processor-cache-gb', '0',
@@ -112,7 +112,7 @@ launchctl bootstrap "$DOMAIN" "$PLIST"
 started=true
 echo "等待 vLLM + vLLM Metal MOSS 加载……"
 deadline=$((SECONDS + 600))
-until curl --max-time 2 -fsS http://127.0.0.1:8097/health >/dev/null 2>&1; do
+until curl --max-time 2 -fsS http://127.0.0.1:9005/health >/dev/null 2>&1; do
   if ! state="$(launchctl print "$SERVICE" 2>/dev/null)"; then
     echo "模型任务已卸载，请检查日志。" >&2
     exit 1
@@ -125,5 +125,5 @@ until curl --max-time 2 -fsS http://127.0.0.1:8097/health >/dev/null 2>&1; do
   if [ "$SECONDS" -ge "$deadline" ]; then echo "模型服务未就绪。" >&2; exit 1; fi
   sleep 2
 done
-curl --max-time 5 -fsS http://127.0.0.1:8097/v1/models | "$python" -c 'import json,sys; assert any(m.get("id")==sys.argv[1] for m in json.load(sys.stdin).get("data",[])), "端口不是预期模型"' "$model_name"
-echo "模型 $model_name 已启动：127.0.0.1:8097；统一接口：http://127.0.0.1/v1/audio/transcriptions（需启动根目录总代理）。"
+curl --max-time 5 -fsS http://127.0.0.1:9005/v1/models | "$python" -c 'import json,sys; assert any(m.get("id")==sys.argv[1] for m in json.load(sys.stdin).get("data",[])), "端口不是预期模型"' "$model_name"
+echo "模型 $model_name 已启动：127.0.0.1:9005；统一接口：http://127.0.0.1/v1/audio/transcriptions（需启动根目录总代理）。"

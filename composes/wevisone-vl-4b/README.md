@@ -3,7 +3,7 @@
 本目录在 Apple Silicon Mac 上以 **vLLM + vLLM Metal** 运行 ModelScope 固定发布的 `tencent-community/WeVisOne-VL-4B`。7 个任务统一由 `POST /v1/chat/completions` 的 `wevisone_task` 分流；模型私有 endpoint / worker 插件复用同一已加载主模型，提供检测、定位、计数、OCR、分割与抠图。不使用 Omni、独立 HTTP shim、CUDA Docker、第二份 Transformers 主模型或 CPU 推理回退。
 
 - 规范模型 ID：**`wevisone-vl-4b`**；根目录目标：`wevisone`。
-- 本机后端：`127.0.0.1:8101`；公开调用与验收统一使用 `http://127.0.0.1/v1/`。
+- 本机后端：`127.0.0.1:9009`；公开调用与验收统一使用 `http://127.0.0.1/v1/`。
 - 原生架构：`Qwen3VLForConditionalGeneration` / `qwen3_vl`，BF16，词表大小 `152680`；无需 `--trust-remote-code`。
 - 统一端点：`POST /v1/chat/completions` + `wevisone_task`；像素任务由 MLX BF16 主模型特征 → Torch-MPS FP32 官方 `mask_decoder.pt` 解码，返回逐对象 mask、alpha、RGBA 抠图与叠加图；旧 `POST /v1/wevisone/predict` 已弃用。
 
@@ -50,7 +50,7 @@ python3 -I runtime_mgmt/lifecycle_control.py status
 ./stop.sh wevisone
 ```
 
-根入口将本模型按 **dynamic、空闲300秒卸载** 管理，启动预算600秒，加载完成后的请求预算1800秒，总代理超时2400秒。目标准备好不等于模型已驻留；首次推理通过统一入口唤醒，冷状态不出现在聚合模型列表中，单模型身份查询返回503且不会唤醒。完成首次真实请求后再核对身份。不要直连8101做业务推理，否则绕过生命周期保活计数；直连仅用于后端故障定位。
+根入口将本模型按 **dynamic、空闲300秒卸载** 管理，启动预算600秒，加载完成后的请求预算1800秒，总代理超时2400秒。目标准备好不等于模型已驻留；首次推理通过统一入口唤醒，冷状态不出现在聚合模型列表中，单模型身份查询返回503且不会唤醒。完成首次真实请求后再核对身份。不要直连9009做业务推理，否则绕过生命周期保活计数；直连仅用于后端故障定位。
 
 **根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有模型私有 overlay；仅在配置/依赖变化或显式 `--rebuild` 时安全停止依赖模型并重建共享后端（可能中断其他模型在途请求）。** 重建时历史共享环境及私有 overlay 按根合同清理；停止失败不删除、构建失败不回退，权重、下载缓存和日志保留。重建后可用 `./start.sh dynamic` 一次准备全部动态模型，勿为单模型验收启动 `all`。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 

@@ -9,6 +9,9 @@ const targets = {
     'qwen-image-2.1-turbo': {location: '@qwenimage', limit: 64 * 1024},
     'seedvr2': {location: '@seedvr2', limit: 25 * 1024 * 1024},
     'wevisone-vl-4b': {location: '@wevisone', limit: 25 * 1024 * 1024},
+    'minicpm5-15b-a2.5b': {location: '@minicpm5', limit: 4 * 1024 * 1024},
+    'vidu-s3-avatar-mini': {location: '@viduavatar', limit: 25 * 1024 * 1024},
+    'vidu-s3-editing-mini': {location: '@viduediting', limit: 25 * 1024 * 1024},
 };
 
 function multipartModel(body, contentType) {

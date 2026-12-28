@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "minicpm5-vllm-metal"
+version = "0.1.0"
+description = "MiniCPM5-15B-A2.5B MoE + DSpark adapter for vLLM Metal"
+requires-python = ">=3.12"
+
+[project.entry-points."vllm.general_plugins"]
+minicpm5_metal = "minicpm5_metal:register"
+
+[project.scripts]
+vllm = "vllm.entrypoints.cli.main:main"
+
+[tool.setuptools]
+py-modules = ["minicpm5_metal", "minicpm5_tool_parser"]

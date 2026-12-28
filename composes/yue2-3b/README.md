@@ -5,7 +5,7 @@
 量化默认 `off`，仅接受 `off/dynamic`；dynamic 必须使用完整离线搜索批准的私有 profile，且 ANE off。旧 `manual-w8a16` 启动接口和手动授权不能用于 dynamic。
 根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh yue2` 或 `./start.sh dynamic` 在冷态调用本目录 `./start.sh --prepare-only` 准备私有环境和 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存、量化资产和日志保留；精度/量化参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
-冷状态的聚合列表不含本模型，单模型身份查询返回503且不唤醒；先在根目录查看 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实音频请求，完成后再检查身份。首次请求在热推理预算之外另留最多600秒加载时间。动态请求只走统一入口，不直连8096；完整音频/流结束前不会启动空闲计时。
+冷状态的聚合列表不含本模型，单模型身份查询返回503且不唤醒；先在根目录查看 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实音频请求，完成后再检查身份。首次请求在热推理预算之外另留最多600秒加载时间。动态请求只走统一入口，不直连9004；完整音频/流结束前不会启动空闲计时。
 
 ## 原生拓扑和版本
 
@@ -45,7 +45,7 @@ cd composes/yue2-3b
 ./start.sh --prepare-only
 ```
 
-准备模式执行环境准备、版本检查、`check_metal.py` tiny MPS 自检、模型下载/验证及 plist 生成，通过 `plutil -lint` 后退出，不 bootstrap 或加载真实模型。16GiB available 仅在实际 bootstrap 前检查，2GiB磁盘门槛保留。已有注册任务或 8096 冲突仍拒绝；未提供 `VLLM_BACKEND_PYTHON` 时调用共享准备器，安全停用全部依赖模型并删除历史环境后重建。非法参数非零退出；无参数仍准备后立即加载：
+准备模式执行环境准备、版本检查、`check_metal.py` tiny MPS 自检、模型下载/验证及 plist 生成，通过 `plutil -lint` 后退出，不 bootstrap 或加载真实模型。16GiB available 仅在实际 bootstrap 前检查，2GiB磁盘门槛保留。已有注册任务或 9004 冲突仍拒绝；未提供 `VLLM_BACKEND_PYTHON` 时调用共享准备器，安全停用全部依赖模型并删除历史环境后重建。非法参数非零退出；无参数仍准备后立即加载：
 
 ```bash
 cd composes/yue2-3b
@@ -70,7 +70,7 @@ YuE2 私有补丁在完整 NAR 结构后接入通用 `DenseSwiGLU`。生产启�
 VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models /实际路径/yue2-private-python ../../extensions/vllm_omni/yue2_3b/prepare_ane.py --frames 512
 ```
 
-校准通过新的隔离 worker 完成，不访问或重启 8096/launchd，也不修改默认服务资源。`--deploy-config /path/to/profile.yaml` 可选择经过独立内存测量的资源 profile；普通ANE校准仅注入观测扩展，不改请求、拓扑、attention 或资源值，只有显式 GPU attention A/B 会切换被测路由。使用源码后端时显式传入相应 `PYTHONPATH`，私有 overlay 仍须使用 `yue2mps2` 版本。
+校准通过新的隔离 worker 完成，不访问或重启 9004/launchd，也不修改默认服务资源。`--deploy-config /path/to/profile.yaml` 可选择经过独立内存测量的资源 profile；普通ANE校准仅注入观测扩展，不改请求、拓扑、attention 或资源值，只有显式 GPU attention A/B 会切换被测路由。使用源码后端时显式传入相应 `PYTHONPATH`，私有 overlay 仍须使用 `yue2mps2` 版本。
 
 共享 RPC 严格要求 `{"supported": true, "result": {...}}`；上游把异常转换成的 `{"supported": false, "error": ...}` 会原样写入 `rpc-error.json` 并终止，**不继续生成、不自动切成 GPU 测量、不假装 ANE 成功**。ANE 准备/构造失败时保留原健康 GPU FFN 组；只有请求已清理且候选 pool/disabled/closed 验证通过后才替换并关闭旧组。批准后的默认组也采用事务替换。
 
@@ -213,7 +213,7 @@ VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models "$runtime/bin/python" -I
 
 **Higgs 等大模型运行时，先由其管理者停止，释放统一内存，再启动 YuE2；本脚本不自动停止其他服务。**
 
-脚本准备模型、生成 plist、启动本机 8096 服务。`prepare.py` 依次输出模型卡仓库名 `/` 后的完整文本转为全小写、主模型目录、VAE 目录；`start.sh` 读取部署名称变量，统一用于 `--served-model-name` 和健康检查，VAE 不单独暴露模型 ID。根目录总代理单独启动，通过请求中的 `model=yue2-3b` 转发；统一入口 `http://127.0.0.1/v1/`：
+脚本准备模型、生成 plist、启动本机 9004 服务。`prepare.py` 依次输出模型卡仓库名 `/` 后的完整文本转为全小写、主模型目录、VAE 目录；`start.sh` 读取部署名称变量，统一用于 `--served-model-name` 和健康检查，VAE 不单独暴露模型 ID。根目录总代理单独启动，通过请求中的 `model=yue2-3b` 转发；统一入口 `http://127.0.0.1/v1/`：
 
 - `YUE2_MODEL_DIR` / `YUE2_VAE_DIR`：可分别显式指定本地目录；无效时直接失败，不下载替代品。
 - 默认复用 `~/.cache/modelscope/hub/models/m-a-p/` 中完整缓存；缺失/不完整时通过 `modelscope download --revision master --local_dir ...` 下载到同一目录。不执行 `.mdl` pickle，不删除 `.mdl` / `.msc`、不完整权重或其他缓存文件。
@@ -223,7 +223,7 @@ VLLM_PLUGINS=metal,omni_metal,vllm_omni_register_models "$runtime/bin/python" -I
 - launchctl label：`com.local.yue2-3b-metal`；plist 和运行时复制的 `metal-deploy.yaml` 位于 `~/Library/Application Support/yue2-3b/`，工作目录也在该目录，避免 launchd 访问 Documents 的 macOS 隐私权限限制；不是登录自启项。修改项目中的 profile 后须重新启停，运行时副本会重新复制。
 - health 等待允许 launchctl 暂处于 `spawn scheduled` / `never exited` 状态，只在任务已卸载或确实退出后提前失败，不再把待启动任务误判成退出。
 - 日志：`~/Library/Logs/yue2-3b-metal.log` / `yue2-3b-metal.error.log`；代理：在根目录执行 `docker compose logs --tail 100 gateway`。
-- 已注册任务或 8096 端口被占用时拒绝启动，不杀其他进程。`stop.sh` 只管理本目录的 Metal 任务，不操作总代理。
+- 已注册任务或 9004 端口被占用时拒绝启动，不杀其他进程。`stop.sh` 只管理本目录的 Metal 任务，不操作总代理。
 
 接口无鉴权，仅供本机；不要暴露公网。根目录总代理保留请求体限制 128 KiB、等待 1800 秒、关闭响应缓冲。
 

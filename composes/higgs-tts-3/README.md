@@ -5,7 +5,7 @@ Apple Silicon 本机使用 **vllm-omni + vllm-omni-metal**，执行上游原生 
 不再使用旧 `higgs_metal`、mlx-audio 融合适配器或自建 HTTP server；接口、模型采样和 codec 由上游 Omni 提供。
 根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh higgs` 或 `./start.sh dynamic` 在冷态调用本目录 `./start.sh --prepare-only` 准备私有环境和 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存、量化资产和日志保留；精度/量化参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
-冷模型不会出现在聚合列表，单模型身份查询返回503且不唤醒；先用根目录 `python3 -I runtime_mgmt/lifecycle_control.py status` 检查登记，再发送下文真实推理curl，完成后复查身份。冷请求在原600秒推理预算之外另留最多600秒加载时间。动态保活只覆盖经总代理的请求，勿旁路直连8095推理。
+冷模型不会出现在聚合列表，单模型身份查询返回503且不唤醒；先用根目录 `python3 -I runtime_mgmt/lifecycle_control.py status` 检查登记，再发送下文真实推理curl，完成后复查身份。冷请求在原600秒推理预算之外另留最多600秒加载时间。动态保活只覆盖经总代理的请求，勿旁路直连9003推理。
 
 
 ## 环境
@@ -36,19 +36,19 @@ cd composes/higgs-tts-3
 
 准备模式保留磁盘检查；16GiB可用内存门槛只约束实际模型加载，HTTP冷启动仍执行生命周期资源门禁。
 
-`--prepare-only` 执行依赖检查、模型发现/下载校验、环境准备及 plist 生成，通过 `plutil -lint` 后退出，不执行 `launchctl bootstrap`。本模型的注册任务或 8095 冲突仍拒绝；未提供 `VLLM_BACKEND_PYTHON` 时会调用共享准备器，安全停用全部依赖模型并删除历史环境后重建。未知、重复或多余参数非零退出。无参数仍准备并立即加载：
+`--prepare-only` 执行依赖检查、模型发现/下载校验、环境准备及 plist 生成，通过 `plutil -lint` 后退出，不执行 `launchctl bootstrap`。本模型的注册任务或 9003 冲突仍拒绝；未提供 `VLLM_BACKEND_PYTHON` 时会调用共享准备器，安全停用全部依赖模型并删除历史环境后重建。未知、重复或多余参数非零退出。无参数仍准备并立即加载：
 
 ```bash
 cd composes/higgs-tts-3
 # 已注册旧任务或需要重新加载配置时，必须先停止：
 ./stop.sh
 ./start.sh
-curl -fsS http://127.0.0.1:8095/health
+curl -fsS http://127.0.0.1:9003/health
 # 根目录 ./start.sh 启动总代理后：
 curl -fsS 'http://127.0.0.1/v1/models?model=higgs-audio-v3-tts-4b'
 ```
 
-本机模型监听 `127.0.0.1:8095`，统一入口为根目录 `http://127.0.0.1/v1/`，按请求的 `model` 路由。`start.sh` 拒绝复用已注册的旧任务或杀掉占用端口的其他进程；下次启动生成新的 launchctl plist，直接执行选定安装环境的 `bin/vllm-omni serve --omni`，不依赖源码目录或 shell 的 venv 激活状态。
+本机模型监听 `127.0.0.1:9003`，统一入口为根目录 `http://127.0.0.1/v1/`，按请求的 `model` 路由。`start.sh` 拒绝复用已注册的旧任务或杀掉占用端口的其他进程；下次启动生成新的 launchctl plist，直接执行选定安装环境的 `bin/vllm-omni serve --omni`，不依赖源码目录或 shell 的 venv 激活状态。
 
 launchctl label 为 `com.local.higgs-tts-3-metal`，配置在 `~/Library/Application Support/higgs-tts-3/`，不是登录自启项。`stop.sh` 只停止本模型。根目录启动或直接调用共享准备器会安全停止全部依赖模型并重建环境；不修改 Homebrew 或其他项目。
 

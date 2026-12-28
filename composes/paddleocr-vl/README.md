@@ -15,11 +15,11 @@ ANE 和 streaming 同样须显式选择各自 provider 并提供绝对路径 pro
 - 官方配方：https://docs.vllm.ai/projects/recipes/en/latest/PaddlePaddle/PaddleOCR-VL.html
 - 官方 Metal 支持矩阵：https://github.com/vllm-project/vllm-metal/blob/main/docs/supported_models.md （1.8 与 1.5/1.6 保持相同的 0.9B 识别架构，仅更新权重；仍需真实推理验收，不能把架构适配等同于本机已通过）。
 - 规范模型 ID：**`paddleocr-vl-1.8`**，不是 `PaddlePaddle/PaddleOCR-VL-1.8`、`paddleocr-vl` 或 `PaddleOCR-VL-1.8-0.9B`。下载仓库仍带作者前缀；部署目录名、launchctl label 和启停简称 `paddleocr` 保持不变。
-- 后端只监听 `127.0.0.1:8098`；公开调用及验收走统一入口 `http://127.0.0.1/v1/`。
+- 后端只监听 `127.0.0.1:9006`；公开调用及验收走统一入口 `http://127.0.0.1/v1/`。
 
 根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh paddleocr` 或 `./start.sh dynamic` 在冷态调用本目录 `start.sh --prepare-only` 校验权重并生成 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存和日志保留；参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
-冷模型不在聚合列表中，单模型身份查询返回503且不唤醒；先在根目录查看 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实OCR请求，完成后再检查身份。冷请求另留最多600秒加载预算；不直连8098推理，避免绕过保活计数。
+冷模型不在聚合列表中，单模型身份查询返回503且不唤醒；先在根目录查看 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实OCR请求，完成后再检查身份。冷请求另留最多600秒加载预算；不直连9006推理，避免绕过保活计数。
 
 ## 环境与准备
 
@@ -44,7 +44,7 @@ cd composes/paddleocr-vl
 
 `--prepare-only` 执行完整准备流程，通过 plist 校验后退出，不 bootstrap。已注册任务和端口冲突仍拒绝，非法参数非零退出。根目录每次重新准备本模型部署；只有 resident 路径在启动最后要求聚合列表含指定 ID。health、列表和登记不能代替识别验收。
 
-未提供 `VLLM_BACKEND_PYTHON` 时，本目录启动脚本也调用共享准备器，安全停用全部依赖模型、删除历史环境后重建；只恢复所选目标。`stop.sh` 仍只停止本模型。先确认下载、磁盘与内存预算，勿为单模型验证启动 `all`；不终止占用 8098 的其他进程，加载最多等待600秒，失败只卸载本次启动任务。
+未提供 `VLLM_BACKEND_PYTHON` 时，本目录启动脚本也调用共享准备器，安全停用全部依赖模型、删除历史环境后重建；只恢复所选目标。`stop.sh` 仍只停止本模型。先确认下载、磁盘与内存预算，勿为单模型验证启动 `all`；不终止占用 9006 的其他进程，加载最多等待600秒，失败只卸载本次启动任务。
 
 launchctl label：`com.local.paddleocr-vl-metal`；plist：`~/Library/Application Support/paddleocr-vl/com.local.paddleocr-vl-metal.plist`，不是登录自启项。日志：`~/Library/Logs/paddleocr-vl-metal.log`、`~/Library/Logs/paddleocr-vl-metal.error.log`。
 

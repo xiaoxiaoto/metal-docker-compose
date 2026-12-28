@@ -7,25 +7,28 @@
 | 请求 / model | 后端 |
 |---|---|
 | `GET /v1/models`（无需 model） | 汇总已就绪后端的模型，返回 OpenAI 标准列表 |
-| 精确路径 `/v1/systemone`（无需 model） | H2O shim，本机 `8740` |
-| 精确路径 `/v1/decisions`（必须 `model=h2o-lightning-4b`） | 经 njs 校验后转 H2O shim，本机 `8740` |
-| `h2o-lightning-4b` | H2O vLLM，`8000`（OpenAI 标准接口） |
-| `higgs-audio-v3-tts-4b` | Higgs Omni，`8095` |
-| `yue2-3b` | YuE2 Omni，`8096` |
-| `moss-transcribe-diarize` | MOSS vLLM，`8097` |
-| `paddleocr-vl-1.8` | PaddleOCR-VL-1.8 vLLM + Metal，`8098` |
-| `qwen-image-2.1-turbo` | Qwen-Image vLLM-Omni + Omni Metal，`8099` |
-| `seedvr2` | SeedVR2 7B FP16，Omni + Omni Metal，`8100` |
-| `wevisone-vl-4b` | WeVisOne-VL-4B vLLM + Metal，`8101`（7 个 `wevisone_task` 任务，含分割与抠图） |
+| 精确路径 `/v1/systemone`（无需 model） | H2O shim，本机 `9002` |
+| 精确路径 `/v1/decisions`（必须 `model=h2o-lightning-4b`） | 经 njs 校验后转 H2O shim，本机 `9002` |
+| `h2o-lightning-4b` | H2O vLLM，`9001`（OpenAI 标准接口） |
+| `higgs-audio-v3-tts-4b` | Higgs Omni，`9003` |
+| `yue2-3b` | YuE2 Omni，`9004` |
+| `moss-transcribe-diarize` | MOSS vLLM，`9005` |
+| `paddleocr-vl-1.8` | PaddleOCR-VL-1.8 vLLM + Metal，`9006` |
+| `qwen-image-2.1-turbo` | Qwen-Image vLLM-Omni + Omni Metal，`9007` |
+| `seedvr2` | SeedVR2 7B FP16，Omni + Omni Metal，`9008` |
+| `wevisone-vl-4b` | WeVisOne-VL-4B vLLM + Metal，`9009`（7 个 `wevisone_task` 任务，含分割与抠图） |
+| `minicpm5-15b-a2.5b` | MiniCPM5-15B-A2.5B (+ DSpark) vLLM + Metal，`9010` |
+| `vidu-s3-avatar-mini` | Vidu-S3 Avatar Mini 原生 MLX + MPS 常驻加速，`9011` |
+| `vidu-s3-editing-mini` | Vidu-S3 Editing Mini 原生 MLX + MPS 常驻加速，`9012` |
 
-`GET /v1/models` 不需要 `model` 参数，并行查询八个后端，只列出实际返回且与路由配置匹配的模型；后端不可达、超时或响应异常时跳过并记录日志，全部不可用时返回空列表。每个模型保留后端的 `id`、`object`、`created`、`owned_by`，不暴露本地模型路径。带 `?model=...` 的旧查询仍按模型转发，用于单后端身份检查。
+`GET /v1/models` 不需要 `model` 参数，并行查询十一个后端，只列出实际返回且与路由配置匹配的模型；后端不可达、超时或响应异常时跳过并记录日志，全部不可用时返回空列表。每个模型保留后端的 `id`、`object`、`created`、`owned_by`，不暴露本地模型路径。带 `?model=...` 的旧查询仍按模型转发，用于单后端身份检查。
 
 ```bash
 curl -fsS http://127.0.0.1/v1/models
 # {"object":"list","data":[{"id":"h2o-lightning-4b","object":"model","created":1791968752,"owned_by":"vllm"}, ...]}
 ```
 
-`/v1/systemone` 经本机生命周期代理转发到 H2O shim `8740`，不检查请求里的 model。精确路径 `/v1/decisions` 则必须先通过 njs 原有的请求体类型、model 和大小校验，且只支持 `h2o-lightning-4b`，再由 `runtime_mgmt/model-lifecycle.json` 的固定 `path_upstreams` 转发到同一 shim；H2O 标准请求（包括 `/v1/chat/completions`、`/v1/completions`、带 model 的 `/v1/models`）仍转发到 vLLM `8000`，不经过 shim。除精确 `/v1/systemone` 外，`/v1/` 请求仍由 njs 从 JSON、multipart 普通表单字段、URL-encoded 表单或查询参数读取 `model`。模型进程、请求方法、原始路径、查询参数和请求体语义不改变；响应保留二进制音频、SSE 和后端状态码。
+`/v1/systemone` 经本机生命周期代理转发到 H2O shim `9002`，不检查请求里的 model。精确路径 `/v1/decisions` 则必须先通过 njs 原有的请求体类型、model 和大小校验，且只支持 `h2o-lightning-4b`，再由 `runtime_mgmt/model-lifecycle.json` 的固定 `path_upstreams` 转发到同一 shim；H2O 标准请求（包括 `/v1/chat/completions`、`/v1/completions`、带 model 的 `/v1/models`）仍转发到 vLLM `9001`，不经过 shim。除精确 `/v1/systemone` 外，`/v1/` 请求仍由 njs 从 JSON、multipart 普通表单字段、URL-encoded 表单或查询参数读取 `model`。模型进程、请求方法、原始路径、查询参数和请求体语义不改变；响应保留二进制音频、SSE 和后端状态码。
 
 重复表单 model、查询/请求体 model 冲突和缺失 model 返回 400；未知模型返回 404；不支持的请求体类型返回 415；超出大小限制返回 413。通过上述校验后，已知非 H2O 模型请求 `/v1/decisions` 返回明确不支持的 400，不转发到其他模型后端；`/v1/decisions/` 返回 404，不接受末尾斜杠绕过。动态模型的推理请求等待冷启动；未准备、启动失败或超时返回 503。常驻但未启动的后端返回 502。
 
@@ -98,7 +101,7 @@ H2O 不再保留模型私有的 ANE／动态量化适配器和离线准备器。
 
 | 模型 | mode | 空闲卸载 |
 |---|---|---|
-| `h2o-lightning-4b` | `resident` | 不自动卸载 |
+| `h2o-lightning-4b` | `dynamic` | 900 秒 |
 | `higgs-audio-v3-tts-4b` | `dynamic` | 900 秒 |
 | `yue2-3b` | `dynamic` | 600 秒 |
 | `moss-transcribe-diarize` | `dynamic` | 900 秒 |
@@ -106,13 +109,16 @@ H2O 不再保留模型私有的 ANE／动态量化适配器和离线准备器。
 | `qwen-image-2.1-turbo` | `dynamic` | 300 秒 |
 | `seedvr2` | `dynamic` | 300 秒 |
 | `wevisone-vl-4b` | `dynamic` | 600 秒 |
+| `minicpm5-15b-a2.5b` | `dynamic` | 300 秒 |
+| `vidu-s3-avatar-mini` | `dynamic` | 300 秒 |
+| `vidu-s3-editing-mini` | `dynamic` | 300 秒 |
 
 WeVisOne 显式配置600秒启动、1800秒请求预算；网关命名路由等待2400秒，以覆盖冷启动与完整推理。公共优化默认关闭，与生命周期 `dynamic` 无关。
 
 每项服务可单独设 `mode`、正数 `idle_timeout`、`startup_timeout`（默认600秒）、`request_timeout`（加载完成后的完整请求预算，默认1800秒；Higgs设为600秒）。`upstream` 与可选 `path_upstreams` 必须为固定 loopback HTTP 地址；`start_command` / `stop_command` 为 argv 数组，不执行 shell，也不拼接请求输入。`ready_path` 默认 `/health`；本部署用 `/v1/models` 和 `ready_model` 核对身份。通用核心可直接运行：
 
 ```bash
-python3 -I runtime_mgmt/model_lifecycle.py --config /absolute/path/services.json --port 18100
+python3 -I runtime_mgmt/model_lifecycle.py --config /absolute/path/services.json --port 9000
 ```
 
 - `resident`：只转发请求；按现有显式脚本启动，不自动加载或卸载。
@@ -125,23 +131,26 @@ python3 -I runtime_mgmt/model_lifecycle.py --config /absolute/path/services.json
 根目录 `./start.sh [--rebuild] [目标...]` 默认先执行联网版本预检并计算共享环境指纹：若 `current` 指向同指纹且通过完整复核（`.ready`、`backend.json`、解释器归属、`check_versions.py --omni` 与 `pip check`），则**直接复用共享环境，保留正在运行的服务与其他模型已有私有 overlay**。仅当配置/锁文件/扩展源码指纹变化、完整性复核失败，或显式传入 `--rebuild` 时，才原子关闭生命周期请求入口并安全停止所有依赖模型、删除历史共享环境和私有 overlay，然后从空目录安装、验证并激活。停止失败或仍有引用环境的进程时拒绝删除；构建失败不回退旧环境。权重、下载缓存、wheel/量化资产和日志保留。所选动态目标在冷态运行 `--prepare-only` 生成或校验 plist，已运行且与当前后端一致的动态服务保持不中断；HTTP 冷启动仍只加载已准备部署，不下载或重建。
 
 ```bash
-./start.sh dynamic          # 准备全部 7 个动态模型（跳过常驻 H2O）；首次或依赖变化时自动重建共享后端
+./start.sh dynamic          # 准备全部 11 个动态模型；首次或依赖变化时自动重建共享后端
 ./start.sh higgs moss       # 支持一次指定多个目标；共享后端指纹未变时复用已有环境，不清空其他模型
-./start.sh --rebuild all    # 强制安全停服、清理历史环境并重建共享后端，再加载 H2O 并准备全部动态模型
+./start.sh --rebuild all    # 强制安全停服、清理历史环境并重建共享后端，再准备全部 11 个动态模型
 python3 -I runtime_mgmt/lifecycle_control.py status
-python3 -I runtime_mgmt/lifecycle_control.py doctor             # 一站式巡检网关、管理器、plist、内存、磁盘、日志与自启
+python3 -I runtime_mgmt/lifecycle_control.py doctor             # 一站式巡检网关、管理器、plist、进程 RSS、vm_stat 内存压缩/交换、磁盘、日志与自启
+python3 -I runtime_mgmt/lifecycle_control.py roofline           # 只读采集本机 Metal Roofline（Decode 带宽 / Prefill TFLOPS / M=1..16 批处理缩放）与 MLX/MPS 分配器回收观测
+python3 -I runtime_mgmt/lifecycle_control.py acceleration-audit # 只读审计 11 个模型的生命周期、批处理并发、前缀缓存、投机解码与优化器/校准器就绪状态
+python3 -I runtime_mgmt/lifecycle_control.py benchmark minicpm5-15b-a2.5b --concurrency 4 --max-tokens 128 # 通过统一入口实测流式 TTFT、TPOT 与并发 Goodput
 python3 -I runtime_mgmt/lifecycle_control.py rotate-logs        # 手动安全 copy-truncate 轮转本机日志（默认 20 MiB × 3 份）
 python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户登录自启代理（uninstall-autostart 移除）
 # 首次实际推理使用下文对应模型的 curl；冷启动需在 --max-time 中另留最多600秒
 ```
 
-控制器将通用核心、适配器和配置复制到 `~/Library/Application Support/model-lifecycle/`，以 `com.local.model-lifecycle` 运行，监听 `127.0.0.1:18100`（配置 `KeepAlive.SuccessfulExit=false` 与 5 秒节流，仅在非零异常退出时自动拉起；正常停止不重启）；日志位于 `~/Library/Logs/model-lifecycle*.log`。`runtime_mgmt/model-lifecycle.json` 同时配置了后台 `log_rotation`（默认每小时对全部本机模型与管理器日志执行不超过 20 MiB、保留 3 份的 copy-truncate 轮转，不中断运行中的日志写入进程）。`install-autostart` 在 `~/Library/LaunchAgents/com.local.model-lifecycle-boot.plist` 写入轻量登录引导代理，登录时幂等调用 `lifecycle_control.py start`。启动前核对现有任务和端口；配置/代码变化时拒绝静默重启。应用配置需先确认无在途请求，再 `./stop.sh lifecycle`、`./start.sh gateway`。管理器停止会回收其持有且空闲的动态服务，外部服务不受影响；在途请求拒绝停止。
+控制器将通用核心、适配器和配置复制到 `~/Library/Application Support/model-lifecycle/`，以 `com.local.model-lifecycle` 运行，监听 `127.0.0.1:9000`（配置 `KeepAlive.SuccessfulExit=false` 与 5 秒节流，仅在非零异常退出时自动拉起；正常停止不重启）；日志位于 `~/Library/Logs/model-lifecycle*.log`。`runtime_mgmt/model-lifecycle.json` 同时配置了后台 `log_rotation`（默认每小时对全部本机模型与管理器日志执行不超过 20 MiB、保留 3 份的 copy-truncate 轮转，不中断运行中的日志写入进程）。`install-autostart` 在 `~/Library/LaunchAgents/com.local.model-lifecycle-boot.plist` 写入轻量登录引导代理，登录时幂等调用 `lifecycle_control.py start`。启动前核对现有任务和端口；配置/代码变化时拒绝静默重启。应用配置需先确认无在途请求，再 `./stop.sh lifecycle`、`./start.sh gateway`。管理器停止会回收其持有且空闲的动态服务，外部服务不受影响；在途请求拒绝停止。
 
 配置复制安装后才生效，运行中的管理器不会热读源码目录中的 JSON。应用配置前先确认并排空在途请求；停止管理器和重建网关会影响统一入口。
 
-从已运行的显式部署切到动态时：先确认该模型无在途请求，用原 `./stop.sh <目标>` 停止，再经总代理请求；下一次由管理器启动才归其所有。不修改或自动停止当前服务。H2O保持常驻，shim仍由原Compose管理。
+从已运行的显式部署切到动态时：先确认该模型无在途请求，用原 `./stop.sh <目标>` 停止，再经总代理请求；下一次由管理器启动才归其所有。不修改或自动停止当前服务。H2O vLLM 模型按需加载并空闲 900 秒卸载，轻量 H2O shim 容器仍由原 Compose 管理。管理器同时在 `status` 中记录每次动态冷启动的分段耗时（`queue_wait_ms`、`bootstrap_ms`、`ready_wait_ms`、`total_ms`）。
 
-冷启动额外检查保守空闲内存与磁盘：普通模型至少16GiB、Qwen-Image至少36GiB、SeedVR2至少24GiB，plist所在盘至少2GiB。可用内存按系统 `memory_pressure -Q` 与物理内存估算，首次不足时在 10 秒内每秒重采样以平滑进程刚退出后的瞬态抖动，持续不足仍保守拒绝；不主动驱逐其他模型或提高MPS水位。此检查不等于生成峰值保证；单纯串行加载也不能保证多模型并驻可行。SeedVR2保留1800秒启动等待，未准备时不会因配置动态就自动下载。
+冷启动额外检查保守空闲内存与磁盘：普通模型至少16GiB、Qwen-Image至少36GiB、MiniCPM5至少34GiB、Vidu-S3 Avatar Mini至少28GiB、SeedVR2至少24GiB、Vidu-S3 Editing Mini至少22GiB，plist所在盘至少2GiB。可用内存按系统 `memory_pressure -Q` 与物理内存估算，首次不足时在 10 秒内每秒重采样以平滑进程刚退出后的瞬态抖动，持续不足仍保守拒绝；不主动驱逐其他模型或提高MPS水位。此检查不等于生成峰值保证；单纯串行加载也不能保证多模型并驻可行。SeedVR2保留1800秒启动等待，未准备时不会因配置动态就自动下载。
 
 
 ## 启停
@@ -151,9 +160,9 @@ python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户�
 ```bash
 ./start.sh             # 默认 gateway；指纹未变时复用已验证共享后端，启动/更新管理器和总代理
 ./start.sh gateway     # 同上；更新代理配置时使用
-./start.sh dynamic     # 准备全部 7 个动态模型（跳过 H2O），使全部动态模型随时可按需冷启动
+./start.sh dynamic     # 准备全部 11 个动态模型，使全部模型随时可按需冷启动
 ./start.sh higgs moss  # 支持多目标；指纹未变时保留已有服务与其他模型私有 overlay
-./start.sh h2o         # 启动 H2O 模型与 shim（resident）
+./start.sh h2o         # 准备动态 H2O 模型与 shim
 ./start.sh higgs       # 准备动态 Higgs
 ./start.sh yue2        # 准备动态 YuE2
 ./start.sh moss        # 准备动态 MOSS
@@ -161,7 +170,10 @@ python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户�
 ./start.sh qwenimage   # 准备动态 Qwen-Image
 ./start.sh seedvr2     # 准备动态 SeedVR2；不加载权重
 ./start.sh wevisone    # 准备动态 WeVisOne-VL-4B
-./start.sh all         # 加载 H2O 并按顺序准备全部动态目标
+./start.sh minicpm5    # 准备动态 MiniCPM5-15B-A2.5B (+ DSpark)
+./start.sh viduavatar  # 准备动态 Vidu-S3 Avatar Mini
+./start.sh viduediting # 准备动态 Vidu-S3 Editing Mini
+./start.sh all         # 按顺序准备全部 11 个动态目标
 ./start.sh lifecycle   # 仅启动/校验生命周期管理器
 ./start.sh --rebuild dynamic  # 强制安全停服、清理历史环境并重建共享后端后再准备全部动态模型
 ./start.sh --help
@@ -170,7 +182,7 @@ python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户�
 ```bash
 ./stop.sh              # 默认只停止总代理
 ./stop.sh gateway      # 同上，不停止模型
-./stop.sh dynamic      # 按逆序停止全部 7 个动态模型（不停止总代理、管理器与 H2O）
+./stop.sh dynamic      # 按逆序停止全部 11 个动态模型（不停止总代理与管理器）
 ./stop.sh higgs moss   # 支持多目标停止
 ./stop.sh h2o          # 只停止 H2O 模型及 shim
 ./stop.sh higgs        # 只停止 Higgs
@@ -180,16 +192,19 @@ python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户�
 ./stop.sh qwenimage    # 只停止 Qwen-Image-2.1-Turbo
 ./stop.sh seedvr2      # 只停止 SeedVR2
 ./stop.sh wevisone     # 只停止 WeVisOne-VL-4B
+./stop.sh minicpm5     # 只停止 MiniCPM5-15B-A2.5B
+./stop.sh viduavatar   # 只停止 Vidu-S3 Avatar Mini
+./stop.sh viduediting  # 只停止 Vidu-S3 Editing Mini
 ./stop.sh lifecycle    # 安全停止管理器；有在途请求则拒绝
 ./stop.sh all          # 停止总代理、管理器及全部模型
 ./stop.sh --help
 ```
 
-Higgs、YuE2 和 MOSS 的启停脚本不操作总代理。H2O shim 由 `composes/h2o-lightning-4b/docker-compose.yml` 管理，绑定 `127.0.0.1:8740`；H2O 启停脚本同时管理模型和 shim。
+Higgs、YuE2 和 MOSS 的启停脚本不操作总代理。H2O shim 由 `composes/h2o-lightning-4b/docker-compose.yml` 管理，绑定 `127.0.0.1:9002`；H2O 启停脚本同时管理模型和 shim。
 
 当共享后端指纹未变且通过复核时，根目录 `./start.sh` 复用现有共享环境并保留已准备的其他模型私有 overlay 及运行中的健康服务；当依赖/补丁指纹变化或显式传入 `--rebuild` 触发重建时，会先安全停用所有依赖模型并删除历史共享与私有环境，此时需用 `./start.sh dynamic` 或 `./start.sh all` 重新准备全部动态目标。resident 显式加载并在最后校验聚合列表；dynamic 冷态调用子目录 `start.sh --prepare-only` 准备私有环境和 plist，不加载权重；已运行且与当前后端一致的 dynamic 服务保持不中断。HTTP 冷启动、健康、列表和配置登记均不替代真实推理验收。
 
-`all` 的模型顺序为 `h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone`，`dynamic` 为 `higgs yue2 moss paddleocr qwenimage seedvr2 wevisone`；停止 `all` 先关闭网关和生命周期管理器，再按相反顺序停止模型，`stop.sh dynamic` 按相反顺序停止全部 7 个动态模型。WeVisOne 部署目录为 [`composes/wevisone-vl-4b/`](composes/wevisone-vl-4b/README.md)，本机端口8101，launchctl label为 `com.local.wevisone-vl-4b-metal`；plist位于 `~/Library/Application Support/wevisone-vl-4b/com.local.wevisone-vl-4b-metal.plist`。
+`all` 与 `dynamic` 的模型顺序均为 `h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone minicpm5 viduavatar viduediting`；停止 `all` 先关闭网关和生命周期管理器，再按相反顺序停止模型，`stop.sh dynamic` 按相反顺序停止全部 11 个动态模型。WeVisOne 部署目录为 [`composes/wevisone-vl-4b/`](composes/wevisone-vl-4b/README.md)，本机端口9009，launchctl label为 `com.local.wevisone-vl-4b-metal`；plist位于 `~/Library/Application Support/wevisone-vl-4b/com.local.wevisone-vl-4b-metal.plist`。MiniCPM5-15B-A2.5B (+ DSpark) 部署目录为 [`composes/minicpm5-15b-a2.5b/`](composes/minicpm5-15b-a2.5b/README.md)，本机端口 9010，launchctl label 为 `com.local.minicpm5-15b-a2.5b-metal`；plist 位于 `~/Library/Application Support/minicpm5-15b-a2.5b/com.local.minicpm5-15b-a2.5b-metal.plist`。Vidu-S3 Avatar Mini 部署目录为 [`composes/vidu-s3-avatar-mini/`](composes/vidu-s3-avatar-mini/README.md)（端口 9011，label `com.local.vidu-s3-avatar-mini-metal`）；Vidu-S3 Editing Mini 部署目录为 [`composes/vidu-s3-editing-mini/`](composes/vidu-s3-editing-mini/README.md)（端口 9012，label `com.local.vidu-s3-editing-mini-metal`）。
 
 ### 共享环境复用与重建合同
 
@@ -221,7 +236,7 @@ Higgs、YuE2 和 MOSS 的启停脚本不操作总代理。H2O shim 由 `composes
 
 共享后端及模型私有适配运行时位于 `~/.local/share/local-model-backend/`：基础环境在 `runtime/<fingerprint>/`，私有覆盖环境在 `overlays/<model>/<fingerprint>/`，`current` 指向通过验证的共享基础环境。模型 plist、工作目录和日志位于各自部署目录对应的用户路径。
 
-`all` 不再同时加载全部模型：当前只有H2O常驻，其余等待实际推理；已被动态请求加载的多个模型仍可能暂时并驻，受各自TTL和资源门禁约束。根目录 `stop.sh` 无参数只停止总代理，管理器继续空闲回收；`stop.sh lifecycle` 原子关闭请求入口后停止管理器，有在途请求则拒绝。`stop.sh all` 在管理器拒绝停止时不会继续杀模型。单模型停止先经管理器处理：自有动态模型在空闲时卸载并更新状态，有在途或未确认结束任务时拒绝；外部服务沿用原显式停止脚本，仍可能中断旁路请求。配置仍为dynamic时，下一次推理可重新加载。持续禁用服务应关闭入口并调整配置，而不是只停止worker。
+`all` 不再同时加载全部模型：当前全部 11 个模型均为 `dynamic`，等待实际推理按需加载；已被动态请求加载的多个模型仍可能暂时并驻，受各自TTL和资源门禁约束。根目录 `stop.sh` 无参数只停止总代理，管理器继续空闲回收；`stop.sh lifecycle` 原子关闭请求入口后停止管理器，有在途请求则拒绝。`stop.sh all` 在管理器拒绝停止时不会继续杀模型。单模型停止先经管理器处理：自有动态模型在空闲时卸载并更新状态，有在途或未确认结束任务时拒绝；外部服务沿用原显式停止脚本，仍可能中断旁路请求。配置仍为dynamic时，下一次推理可重新加载。持续禁用服务应关闭入口并调整配置，而不是只停止worker。
 
 ## 接口调用示例
 
@@ -302,7 +317,7 @@ curl --fail-with-body --show-error --connect-timeout 5 --max-time 1800 \
 
 成功需 HTTP 200、`model=h2o-lightning-4b`、`attention_mode=bidirectional`、`probability_source=native` 与有效 `usage`；官方 three-probe 必须通过，不能绕过503。`answers` 是以问题名为键的对象：`answers.priority.choice` 应为 `p1`，`answers.all_users.noul` 是 `[0,1]` 内的真假概率，`answers.urgency.score` 是 `[0,2]` 内的等级期望值。choice 与 score 的概率分布应非负且归一化；不要把这些字段当聊天文本。JSON 中文解码仅改变展示，不修改字段或数值，`pipefail` 保留 curl 失败状态。
 
-**One-way：官方 OpenAI Decisions 接口。** 精确 `POST /v1/decisions` 必须提供 `model=h2o-lightning-4b`，经原模型/类型/大小验证后转到 shim `8740`。下例显式 `attention_mode=causal`，也可切 `bidirectional`；请求使用 `input` 和数组形式 `questions`，`predicate` 对应真假概率、`choice` 使用 `choices`、`score` 使用 `levels`，不能直接复制 SystemOne 的请求结构。BOX 使用后面的 SystemOne 示例，不属于此 Decisions 问题类型集合。
+**One-way：官方 OpenAI Decisions 接口。** 精确 `POST /v1/decisions` 必须提供 `model=h2o-lightning-4b`，经原模型/类型/大小验证后转到 shim `9002`。下例显式 `attention_mode=causal`，也可切 `bidirectional`；请求使用 `input` 和数组形式 `questions`，`predicate` 对应真假概率、`choice` 使用 `choices`、`score` 使用 `levels`，不能直接复制 SystemOne 的请求结构。BOX 使用后面的 SystemOne 示例，不属于此 Decisions 问题类型集合。
 
 ```bash
 set -o pipefail
@@ -349,7 +364,7 @@ curl --fail-with-body --show-error --connect-timeout 5 --max-time 1800 \
 
 成功需 HTTP 200、`model=h2o-lightning-4b` 和有效 `usage`。新版 Decisions 的 **`answers` 是数组**，按每项的 `name` 对应问题：`outage` 项的 `probability` 在 `[0,1]` 内，`team` 项的 `choice` 应为 `payments`，`urgency` 项的 `score` 在 `[0,2]` 内；choice/score 的 `probabilities` 也是数组，应为有效分布。它不同于 SystemOne 的 `answers.<问题名>` 对象，也不是 Chat Completions 的 `choices`；此接口不返回 SystemOne 的顶层 `attention_mode` 或 `probability_source`。JSON 在终端展示，不保存文件；以上示例尚未作真实新版权重推理验收。
 
-**按 model 路由的 OpenAI 标准推理模式：** 使用 `/v1/chat/completions`，通过 `model` 选择 H2O，使用标准的 `messages` 字段；请求直接转发到 vLLM `8000`，不使用 `state` / `questions` 或末尾斜杠的变通路径。
+**按 model 路由的 OpenAI 标准推理模式：** 使用 `/v1/chat/completions`，通过 `model` 选择 H2O，使用标准的 `messages` 字段；请求直接转发到 vLLM `9001`，不使用 `state` / `questions` 或末尾斜杠的变通路径。
 
 ```bash
 set -o pipefail
@@ -1117,8 +1132,120 @@ curl --fail-with-body --show-error --connect-timeout 5 --max-time 2400 \
 
 旧的 `POST /v1/wevisone/predict` 仍可用，但响应头带 `Deprecation: true` 与 `Link: </v1/chat/completions>; rel="successor-version"`，下个 minor 版本删除。迁移时把 `task`/`image_url`/`query` 改写为 `wevisone_task` 与 `messages`，`max_new_tokens` 改为 `max_tokens`，其余解码参数可省略；旧的扁平响应字段 `response`、`image_size`、`objects`、`artifacts` 分别对应 `choices[0].message.content` 与 `message.pixel` 的同名字段。
 
+### MiniCPM5-15B-A2.5B (+ DSpark)：通用对话、思考与工具调用
+
+基于 ModelScope 官方 `OpenBMB/MiniCPM5-15B-A2.5B`（BF16，约 30.0 GB）与配套投机解码草稿模型 `OpenBMB/MiniCPM5-15B-A2.5B-DSpark`（BF16，约 0.86 GB），对外规范模型 ID 为 `minicpm5-15b-a2.5b`（动态加载，空闲 300 秒自动卸载）。支持思考模式（默认开启，传 `"chat_template_kwargs": {"enable_thinking": false}` 可关闭）与 `minicpm5` XML 工具调用解析；详细说明见 [`composes/minicpm5-15b-a2.5b/README.md`](composes/minicpm5-15b-a2.5b/README.md)。
+
+```bash
+set -o pipefail
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  'http://127.0.0.1/v1/models'
+
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  --get 'http://127.0.0.1/v1/models' \
+  --data-urlencode 'model=minicpm5-15b-a2.5b'
+
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 1800 \
+  'http://127.0.0.1/v1/chat/completions' \
+  --header 'Content-Type: application/json' \
+  --data-binary '{
+    "model": "minicpm5-15b-a2.5b",
+    "messages": [
+      {"role": "user", "content": "用一句话解释 Apple Silicon 的统一内存。"}
+    ],
+    "temperature": 0,
+    "max_tokens": 512,
+    "stream": false
+  }' | \
+  python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), ensure_ascii=False, indent=2))'
+```
+
+### Vidu-S3 Avatar Mini：音频驱动数字人视频
+
+基于 ModelScope 官方 [`GensPI/Vidu-S3`](https://modelscope.cn/models/GensPI/Vidu-S3) 的 `avatar-mini`（默认 `METAL_QUANTIZATION=off` 下采用常驻原生 MLX `video_x` FP16 + `audio_a` 无损 8-bit + CPU FP32 AMX 按需流式 `c_*` KV LRU 缓存 + 常驻 LightVAE BF16 解码器，默认 `num_steps=3` 并保留 `clean_sink`；`teacache=true` 仅限 3 步调度；支持公共 `METAL_QUANTIZATION=dynamic` 合同），对外规范模型 ID 为 `vidu-s3-avatar-mini`（动态加载，空闲 300 秒自动卸载）。未命中提示词缓存时 `T5GemmaTextEncoder` 在短生命周期独立子进程中执行并退出以避免内存压缩页滞留；普通单句提示词自动规范化为上游 7 段式 S3 Markdown 合同（已包含 `# Multimodal Input Description` 或 JSON 对象/时间轴的提示词保持原样）。共享文本编码器 `google/t5gemma-9b-9b-prefixlm-it` 由 ModelScope 免登录仅拉取 4 个 encoder 分片；详细参数与限制见 [`composes/vidu-s3-avatar-mini/README.md`](composes/vidu-s3-avatar-mini/README.md)。
+
+```bash
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  'http://127.0.0.1/v1/models'
+
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  --get 'http://127.0.0.1/v1/models' \
+  --data-urlencode 'model=vidu-s3-avatar-mini'
+
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 3600 \
+  'http://127.0.0.1/v1/videos/sync' \
+  --form 'model=vidu-s3-avatar-mini' \
+  --form 'prompt=The speaker looks at the camera and speaks naturally with subtle head movement.' \
+  --form 'image=@/实际路径/portrait.png;type=image/png' \
+  --form 'audio=@/实际路径/speech.wav;type=audio/wav' \
+  --form 'duration=2.0' \
+  --form 'resolution=512' \
+  --form 'num_steps=3' \
+  --form 'seed=42' \
+  --dump-header /tmp/vidu-s3-avatar-mini-test.headers \
+  --output /tmp/vidu-s3-avatar-mini-test.mp4 &&
+open /tmp/vidu-s3-avatar-mini-test.mp4
+
+curl --fail-with-body --show-error --no-buffer --connect-timeout 5 --max-time 3600 \
+  'http://127.0.0.1/v1/videos/stream' \
+  --form 'model=vidu-s3-avatar-mini' \
+  --form 'prompt=The speaker looks at the camera and speaks naturally with subtle head movement.' \
+  --form 'image=@/实际路径/portrait.png;type=image/png' \
+  --form 'audio=@/实际路径/speech.wav;type=audio/wav' \
+  --form 'duration=4.0' \
+  --form 'resolution=512' \
+  --form 'num_steps=3' \
+  --form 'stream_format=fmp4' \
+  --form 'seed=42' \
+  --dump-header /tmp/vidu-s3-avatar-mini-stream.headers \
+  --output /tmp/vidu-s3-avatar-mini-stream.mp4 &&
+open /tmp/vidu-s3-avatar-mini-stream.mp4
+```
+
+### Vidu-S3 Editing Mini：参考图与文本驱动视频编辑
+
+基于 ModelScope 官方 [`GensPI/Vidu-S3`](https://modelscope.cn/models/GensPI/Vidu-S3) 的 `editing-mini`（默认 `METAL_QUANTIZATION=off` 下采用常驻原生 MLX `video_x` FP16 + CPU FP32 AMX 按需流式 `c_*` KV LRU 缓存 + 常驻 LightVAE BF16 解码器，默认 `num_steps=2` 且拒绝 `teacache=true`；支持公共 `METAL_QUANTIZATION=dynamic` 合同），对外规范模型 ID 为 `vidu-s3-editing-mini`（动态加载，空闲 300 秒自动卸载）。未命中提示词缓存时 `T5GemmaTextEncoder` 在短生命周期独立子进程中执行并退出以避免内存压缩页滞留；普通单句提示词自动规范化为上游 6 段式 S3 Markdown 合同（已包含 `# Multimodal Input Description` 或 JSON 对象的提示词保持原样）；详细参数与限制见 [`composes/vidu-s3-editing-mini/README.md`](composes/vidu-s3-editing-mini/README.md)。
+
+```bash
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  'http://127.0.0.1/v1/models'
+
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  --get 'http://127.0.0.1/v1/models' \
+  --data-urlencode 'model=vidu-s3-editing-mini'
+
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 3600 \
+  'http://127.0.0.1/v1/videos/sync' \
+  --form 'model=vidu-s3-editing-mini' \
+  --form 'prompt=Change the jacket to the blazer in <Image1> while preserving the subject motion.' \
+  --form 'video=@/实际路径/source.mp4;type=video/mp4' \
+  --form 'reference_image=@/实际路径/reference.png;type=image/png' \
+  --form 'duration=1.0' \
+  --form 'resolution=512' \
+  --form 'num_steps=2' \
+  --form 'seed=42' \
+  --dump-header /tmp/vidu-s3-editing-mini-test.headers \
+  --output /tmp/vidu-s3-editing-mini-test.mp4 &&
+open /tmp/vidu-s3-editing-mini-test.mp4
+
+curl --fail-with-body --show-error --no-buffer --connect-timeout 5 --max-time 3600 \
+  'http://127.0.0.1/v1/videos/stream' \
+  --form 'model=vidu-s3-editing-mini' \
+  --form 'prompt=Change the jacket to the blazer in <Image1> while preserving the subject motion.' \
+  --form 'video=@/实际路径/source.mp4;type=video/mp4' \
+  --form 'reference_image=@/实际路径/reference.png;type=image/png' \
+  --form 'duration=2.0' \
+  --form 'resolution=512' \
+  --form 'num_steps=2' \
+  --form 'stream_format=fmp4' \
+  --form 'seed=42' \
+  --dump-header /tmp/vidu-s3-editing-mini-stream.headers \
+  --output /tmp/vidu-s3-editing-mini-stream.mp4 &&
+open /tmp/vidu-s3-editing-mini-stream.mp4
+```
+
 ### 限制与配置检查
-WeVisOne-VL-4B 整个 JSON 请求体（含图片data URL的base64）25 MiB / 1800 秒推理，冷启动另有600秒，网关等待2400秒；带 `wevisone_task` 时 `max_tokens` 上限4096、不支持流式，原图不超过4,194,304像素。SeedVR2 整个 multipart 请求 25 MiB / 1800 秒。Qwen-Image 整个请求体（包括文生图 JSON、编辑 multipart 表单）64 KiB / 1800 秒；URL 输入由后端另行下载，不能将此限制理解为可上传 64 KiB 以上的图片。PaddleOCR-VL 整个 JSON 请求体 25 MiB / 1800 秒。保留原限制：Higgs 25 MiB / 600 秒，YuE2 128 KiB / 1800 秒，MOSS 整个请求体 25 MiB / 1800 秒；H2O 标准接口和 Decisions 整个请求体 25 MiB，systemone 100 MiB / 1800 秒。为读取 model，非 systemone 请求体先缓存在内存（每请求最多 25 MiB），之后原样转发；不是流式上传。
+Vidu-S3 Avatar Mini 与 Vidu-S3 Editing Mini 整个 multipart 请求 25 MiB / 3600 秒推理，冷启动另有 600 秒，网关等待 4200 秒。MiniCPM5-15B-A2.5B 整个 JSON 请求体 4 MiB / 1800 秒推理，冷启动另有 600 秒，网关等待 2400 秒。WeVisOne-VL-4B 整个 JSON 请求体（含图片data URL的base64）25 MiB / 1800 秒推理，冷启动另有600秒，网关等待2400秒；带 `wevisone_task` 时 `max_tokens` 上限4096、不支持流式，原图不超过4,194,304像素。SeedVR2 整个 multipart 请求 25 MiB / 1800 秒。Qwen-Image 整个请求体（包括文生图 JSON、编辑 multipart 表单）64 KiB / 1800 秒；URL 输入由后端另行下载，不能将此限制理解为可上传 64 KiB 以上的图片。PaddleOCR-VL 整个 JSON 请求体 25 MiB / 1800 秒。保留原限制：Higgs 25 MiB / 600 秒，YuE2 128 KiB / 1800 秒，MOSS 整个请求体 25 MiB / 1800 秒；H2O 标准接口和 Decisions 整个请求体 25 MiB，systemone 100 MiB / 1800 秒。为读取 model，非 systemone 请求体先缓存在内存（每请求最多 25 MiB），之后原样转发；不是流式上传。
 像素端点额外限制原图不超过4,194,304像素、单图最多16个对象，仅允许 HTTPS 或 JPEG/PNG data URL；不支持 HTTP、重定向、本地路径或流式像素输出。
 
 部署配置检查：

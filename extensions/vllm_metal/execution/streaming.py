@@ -13,6 +13,7 @@ The byte budget limits one serialized weight+bias chunk, not input, output,
 framework allocator caches, or transient device/host copies.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -343,18 +344,34 @@ def _load_manifest(directory_fd, limit):
     return manifest, hashlib.sha256(raw).digest()
 
 
+def _read_verified_chunk(directory_fd, chunk):
+    fd = _open_file(directory_fd, chunk["file"])
+    try:
+        if os.fstat(fd).st_size != chunk["bytes"]:
+            raise ValueError("chunk size changed")
+        data = _read_bounded(fd, chunk["bytes"])
+    finally:
+        os.close(fd)
+    if hashlib.sha256(data).hexdigest() != chunk["sha256"]:
+        raise ValueError("chunk checksum mismatch")
+    return data
+
+
 class StreamedLinear(nn.Module):
     """An MPS-only, serialized, inference-only linear backed by raw chunks."""
     metal_requires_eager = True
 
-    def __init__(self, directory, *, max_weight_bytes=_DEFAULT_LIMIT, device="mps"):
+    def __init__(self, directory, *, max_weight_bytes=_DEFAULT_LIMIT, device="mps", prefetch=True):
         super().__init__()
         _positive_int(max_weight_bytes, "max_weight_bytes")
+        if type(prefetch) is not bool:
+            raise ValueError("prefetch must be boolean")
         device = torch.device(device)
         if device.type != "mps" or device.index not in (None, 0):
             raise ValueError("StreamedLinear only supports MPS")
         self._lock = threading.Lock()
         self._directory_fd = None
+        self._executor = None
         parent_fd, name = _open_parent(directory)
         try:
             fd = os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=parent_fd)
@@ -371,6 +388,11 @@ class StreamedLinear(nn.Module):
         self._manifest_hash = manifest_hash
         self._device = device
         self._max_weight_bytes = max_weight_bytes
+        self._prefetch = prefetch and len(manifest["chunks"]) > 1
+        if self._prefetch:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="metal-stream-io"
+            )
         self.in_features = manifest["in_features"]
         self.out_features = manifest["out_features"]
         self.training = False
@@ -396,6 +418,10 @@ class StreamedLinear(nn.Module):
 
     def close(self):
         with self._lock:
+            executor = getattr(self, "_executor", None)
+            if executor is not None:
+                self._executor = None
+                executor.shutdown(wait=True, cancel_futures=True)
             if self._directory_fd is not None:
                 os.close(self._directory_fd)
                 self._directory_fd = None
@@ -410,6 +436,10 @@ class StreamedLinear(nn.Module):
         self.close()
 
     def __del__(self):
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            self._executor = None
+            executor.shutdown(wait=True, cancel_futures=True)
         fd = getattr(self, "_directory_fd", None)
         if fd is not None:
             os.close(fd)
@@ -442,31 +472,46 @@ class StreamedLinear(nn.Module):
             output = torch.empty(
                 (*input.shape[:-1], self.out_features), dtype=dtype, device=input.device
             )
-            for chunk in self._manifest["chunks"]:
-                fd = _open_file(self._directory_fd, chunk["file"])
-                try:
-                    if os.fstat(fd).st_size != chunk["bytes"]:
-                        raise ValueError("chunk size changed")
-                    data = _read_bounded(fd, chunk["bytes"])
-                finally:
-                    os.close(fd)
-                if hashlib.sha256(data).hexdigest() != chunk["sha256"]:
-                    raise ValueError("chunk checksum mismatch")
-                rows = chunk["row_end"] - chunk["row_start"]
-                flat = torch.frombuffer(data, dtype=dtype)
-                weight_elements = rows * self.in_features
-                weight = flat[:weight_elements].view(rows, self.in_features)
-                bias = flat[weight_elements:] if self._manifest["bias"] else None
-                device_weight = device_bias = result = None
-                try:
-                    device_weight = weight.to(input.device)
-                    if bias is not None:
-                        device_bias = bias.to(input.device)
-                    result = F.linear(input, device_weight, device_bias)
-                    output[..., chunk["row_start"] : chunk["row_end"]].copy_(result)
-                finally:
-                    torch.mps.synchronize()
-                    del device_weight, device_bias, result, weight, bias, flat, data
+            chunks = self._manifest["chunks"]
+            executor = self._executor if len(chunks) > 1 else None
+            next_future = (
+                executor.submit(_read_verified_chunk, self._directory_fd, chunks[0])
+                if executor is not None
+                else None
+            )
+            try:
+                for index, chunk in enumerate(chunks):
+                    if next_future is not None:
+                        data = next_future.result()
+                        next_future = None
+                    else:
+                        data = _read_verified_chunk(self._directory_fd, chunk)
+                    if executor is not None and index + 1 < len(chunks):
+                        next_future = executor.submit(
+                            _read_verified_chunk, self._directory_fd, chunks[index + 1]
+                        )
+                    rows = chunk["row_end"] - chunk["row_start"]
+                    flat = torch.frombuffer(data, dtype=dtype)
+                    weight_elements = rows * self.in_features
+                    weight = flat[:weight_elements].view(rows, self.in_features)
+                    bias = flat[weight_elements:] if self._manifest["bias"] else None
+                    device_weight = device_bias = result = None
+                    try:
+                        device_weight = weight.to(input.device)
+                        if bias is not None:
+                            device_bias = bias.to(input.device)
+                        result = F.linear(input, device_weight, device_bias)
+                        output[..., chunk["row_start"] : chunk["row_end"]].copy_(result)
+                    finally:
+                        torch.mps.synchronize()
+                        del device_weight, device_bias, result, weight, bias, flat, data
+            finally:
+                if next_future is not None:
+                    next_future.cancel()
+                    try:
+                        next_future.result()
+                    except BaseException:
+                        pass
             return output
 
 

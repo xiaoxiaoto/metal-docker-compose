@@ -7,12 +7,12 @@ raw_targets=()
 for arg in "$@"; do
   case "$arg" in
     -h|--help)
-      echo "用法：./start.sh [--rebuild] [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all]..."
-      echo "默认 gateway；共享后端指纹未变时默认复用已验证环境并保留已有模型私有环境；加 --rebuild 强制安全停服重建；dynamic 准备全部 7 个动态模型（不含 h2o）。模式见 runtime_mgmt/model-lifecycle.json。"
+      echo "用法：./start.sh [--rebuild] [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|all]..."
+      echo "默认 gateway；共享后端指纹未变时默认复用已验证环境并保留已有模型私有环境；加 --rebuild 强制安全停服重建；dynamic 准备全部 11 个动态模型。模式见 runtime_mgmt/model-lifecycle.json。"
       exit 0 ;;
     --rebuild)
       rebuild=true ;;
-    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all)
+    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|all)
       raw_targets+=("$arg") ;;
     *)
       echo "未知参数或服务：${arg}；运行 ./start.sh --help 查看用法。" >&2
@@ -39,7 +39,7 @@ for t in "${raw_targets[@]}"; do
 done
 
 # H2O 由用户手动下载；缺少新版发布时不触发共享后端升级或启动其他服务。
-if has_target h2o || has_target all; then
+if has_target h2o || has_target dynamic || has_target all; then
   python3 ./composes/h2o-lightning-4b/prepare.py --check-model >/dev/null
 fi
 commands=(docker curl launchctl python3)
@@ -63,7 +63,7 @@ if [ "${#targets[@]}" -eq 1 ] && [ "${targets[0]}" = lifecycle ]; then
   python3 -I ./runtime_mgmt/lifecycle_control.py status
   exit 0
 fi
-if [ "$rebuild" = true ] || has_target gateway || has_target wevisone || has_target all || \
+if [ "$rebuild" = true ] || has_target gateway || has_target wevisone || has_target minicpm5 || has_target viduavatar || has_target viduediting || has_target all || \
     [ -z "$(docker compose ps --status running --quiet gateway)" ] || \
     ! curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1/health >/dev/null; then
   docker compose build
@@ -87,31 +87,44 @@ start_model() {
   case "$name" in
     h2o)
       directory=h2o-lightning-4b; label=com.local.h2o-lightning-vllm
-      model=h2o-lightning-4b; port=8000 ;;
+      model=h2o-lightning-4b; port=9001 ;;
     higgs)
       directory=higgs-tts-3; label=com.local.higgs-tts-3-metal
-      model=higgs-audio-v3-tts-4b; port=8095 ;;
+      model=higgs-audio-v3-tts-4b; port=9003 ;;
     yue2)
       directory=yue2-3b; label=com.local.yue2-3b-metal
-      model=yue2-3b; port=8096 ;;
+      model=yue2-3b; port=9004 ;;
     moss)
       directory=moss-transcribe-diarize; label=com.local.moss-transcribe-diarize-metal
-      model=moss-transcribe-diarize; port=8097 ;;
+      model=moss-transcribe-diarize; port=9005 ;;
     paddleocr)
       directory=paddleocr-vl; label=com.local.paddleocr-vl-metal
-      model=paddleocr-vl-1.8; port=8098 ;;
+      model=paddleocr-vl-1.8; port=9006 ;;
     qwenimage)
       directory=qwen-image-2.1-turbo; label=com.local.qwen-image-2.1-turbo-metal
-      model=qwen-image-2.1-turbo; port=8099 ;;
+      model=qwen-image-2.1-turbo; port=9007 ;;
     seedvr2)
       directory=seedvr2; label=com.local.seedvr2-metal
-      model=seedvr2; port=8100 ;;
+      model=seedvr2; port=9008 ;;
     wevisone)
       directory=wevisone-vl-4b; label=com.local.wevisone-vl-4b-metal
-      model=wevisone-vl-4b; port=8101 ;;
+      model=wevisone-vl-4b; port=9009 ;;
+    minicpm5)
+      directory=minicpm5-15b-a2.5b; label=com.local.minicpm5-15b-a2.5b-metal
+      model=minicpm5-15b-a2.5b; port=9010 ;;
+    viduavatar)
+      directory=vidu-s3-avatar-mini; label=com.local.vidu-s3-avatar-mini-metal
+      model=vidu-s3-avatar-mini; port=9011 ;;
+    viduediting)
+      directory=vidu-s3-editing-mini; label=com.local.vidu-s3-editing-mini-metal
+      model=vidu-s3-editing-mini; port=9012 ;;
   esac
   local deployment="composes/$directory"
-  plist="$HOME/Library/Application Support/$directory/$label.plist"
+  if [ "$name" = h2o ]; then
+    plist="$HOME/Library/Application Support/h2o-lightning-shim/$label.plist"
+  else
+    plist="$HOME/Library/Application Support/$directory/$label.plist"
+  fi
   if [ "$(python3 -I ./runtime_mgmt/lifecycle_control.py mode "$model")" = dynamic ]; then
     if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
       if ! curl --connect-timeout 1 --max-time 5 -fsS "http://127.0.0.1:$port/health" >/dev/null; then
@@ -119,7 +132,11 @@ start_model() {
         return 1
       fi
       python3 -I ./runtime_mgmt/lifecycle_control.py check-dynamic "$model"
-      python3 -I ./common_env/check_versions.py --omni --plist "$plist"
+      if [ "$name" = h2o ] || [ "$name" = minicpm5 ]; then
+        python3 -I ./common_env/check_versions.py --plist "$plist"
+      else
+        python3 -I ./common_env/check_versions.py --omni --plist "$plist"
+      fi
       dynamic_models+=("$model")
       echo "$name 已处于运行状态且与当前后端一致，跳过重准备（不中断在途请求）。"
       return
@@ -144,7 +161,7 @@ start_model() {
   fi
   if [ "$name" = h2o ]; then
     if ! curl --connect-timeout 1 --max-time 5 --retry 5 --retry-all-errors --retry-connrefused --retry-delay 1 \
-        -fsS --get http://127.0.0.1:8740/v1/models --data-urlencode "model=$model" | \
+        -fsS --get http://127.0.0.1:9002/v1/models --data-urlencode "model=$model" | \
         python3 -c 'import json,sys; assert any(m.get("id")==sys.argv[1] for m in json.load(sys.stdin).get("data",[])), "H2O shim 模型名称不一致"' "$model"; then
       echo "H2O vLLM 已就绪，但 shim 尚未就绪或模型名称不一致；请检查 H2O Compose。" >&2
       return 1
@@ -167,12 +184,12 @@ for target in "${targets[@]}"; do
   case "$target" in
     all)
       echo "按 runtime_mgmt/model-lifecycle.json 依次部署目标：resident 加载，dynamic 准备私有环境与配置；任一步失败停止后续目标。"
-      for service in h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone; do
+      for service in h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone minicpm5 viduavatar viduediting; do
         add_model "$service"
       done ;;
     dynamic)
-      echo "按顺序准备全部 7 个 dynamic 模型（跳过常驻 h2o）；任一步失败停止后续目标。"
-      for service in higgs yue2 moss paddleocr qwenimage seedvr2 wevisone; do
+      echo "按顺序准备全部 11 个 dynamic 模型；任一步失败停止后续目标。"
+      for service in h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone minicpm5 viduavatar viduediting; do
         add_model "$service"
       done ;;
     gateway|lifecycle) ;;

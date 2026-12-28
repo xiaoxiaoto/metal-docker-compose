@@ -23,8 +23,8 @@ if launchctl print "$SERVICE" >/dev/null 2>&1; then
   echo "WeVisOne-VL-4B 任务已注册；不重载或停止现有任务，请先检查日志，必要时 ./stop.sh。" >&2
   exit 1
 fi
-if lsof -nP -iTCP:8101 -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "8101 端口已占用；不停止其他进程。" >&2
+if lsof -nP -iTCP:9009 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "9009 端口已占用；不停止其他进程。" >&2
   exit 1
 fi
 workdir="$(mktemp -d)"
@@ -76,7 +76,7 @@ config = {
     'Label': 'com.local.wevisone-vl-4b-metal',
     # 一个原生 MLX backbone；像素插件在 worker 初始化阶段加载已核验的 MPS decoder。
     'ProgramArguments': [cli, 'serve', directory, '--served-model-name', name,
-        '--host', '127.0.0.1', '--port', '8101', '--load-format', 'safetensors',
+        '--host', '127.0.0.1', '--port', '9009', '--load-format', 'safetensors',
         '--dtype', 'bfloat16', '--max-model-len', '8192', '--max-num-seqs', '1',
         '--worker-extension-cls', 'wevisone_vl_metal.worker.PixelWorkerExtension',
         '--max-num-batched-tokens', '8192', '--gpu-memory-utilization', '0.35',
@@ -114,7 +114,7 @@ launchctl bootstrap "$DOMAIN" "$PLIST"
 started=true
 echo "等待 vLLM + vLLM Metal WeVisOne-VL-4B 加载（最多 10 分钟）……"
 deadline=$((SECONDS + 600))
-until curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:8101/health >/dev/null 2>&1; do
+until curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:9009/health >/dev/null 2>&1; do
   if ! state="$(launchctl print "$SERVICE" 2>/dev/null)"; then
     echo "模型任务已卸载，请检查日志。" >&2
     exit 1
@@ -126,5 +126,5 @@ until curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:8101/health >/
   if [ "$SECONDS" -ge "$deadline" ]; then echo "模型服务未就绪。" >&2; exit 1; fi
   sleep 2
 done
-curl --connect-timeout 5 --max-time 10 -fsS http://127.0.0.1:8101/v1/models | "$python" -c 'import json,sys; assert any(m.get("id")==sys.argv[1] for m in json.load(sys.stdin).get("data",[])), "端口不是预期模型"' "$model_name"
-echo "模型 $model_name 已启动：127.0.0.1:8101；统一接口：http://127.0.0.1/v1/chat/completions、http://127.0.0.1/v1/wevisone/predict（需启动/更新根目录总代理）。"
+curl --connect-timeout 5 --max-time 10 -fsS http://127.0.0.1:9009/v1/models | "$python" -c 'import json,sys; assert any(m.get("id")==sys.argv[1] for m in json.load(sys.stdin).get("data",[])), "端口不是预期模型"' "$model_name"
+echo "模型 $model_name 已启动：127.0.0.1:9009；统一接口：http://127.0.0.1/v1/chat/completions、http://127.0.0.1/v1/wevisone/predict（需启动/更新根目录总代理）。"

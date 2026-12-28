@@ -24,8 +24,8 @@ if launchctl print "$SERVICE" >/dev/null 2>&1; then
   echo "YuE2 任务已注册；先运行 ./stop.sh，再 ./start.sh，以免继续使用旧后端。" >&2
   exit 1
 fi
-if lsof -nP -iTCP:8096 -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "8096 端口已占用；不终止其他进程。" >&2
+if lsof -nP -iTCP:9004 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "9004 端口已占用；不终止其他进程。" >&2
   exit 1
 fi
 python3 -c 'import platform,sys; sys.exit(0 if sys.version_info >= (3,9) and int(platform.mac_ver()[0].split(".")[0]) >= 15 else "需要 Python >= 3.9、macOS >= 15")'
@@ -136,7 +136,7 @@ config = {
     'ProgramArguments': [cli, 'serve', str(directory), '--omni',
                          '--served-model-name', name,
                          '--deploy-config', str(deploy),
-                         '--host', '127.0.0.1', '--port', '8096'],
+                         '--host', '127.0.0.1', '--port', '9004'],
     'WorkingDirectory': str(target.parent), 'RunAtLoad': True, 'KeepAlive': False,
     'ExitTimeOut': 30, 'AbandonProcessGroup': False,
     'EnvironmentVariables': {
@@ -175,7 +175,7 @@ started=true
 
 echo "等待统一后端的 vLLM-Omni + Omni Metal 原生 YuE2 单阶段加载（YuE2 私有 MPS 修复）……"
 deadline=$((SECONDS + 600))
-until curl --max-time 2 -fsS http://127.0.0.1:8096/health >/dev/null 2>&1; do
+until curl --max-time 2 -fsS http://127.0.0.1:9004/health >/dev/null 2>&1; do
   if ! state="$(launchctl print "$SERVICE" 2>/dev/null)"; then
     echo "模型任务已卸载，请检查日志。" >&2
     exit 1
@@ -192,5 +192,5 @@ until curl --max-time 2 -fsS http://127.0.0.1:8096/health >/dev/null 2>&1; do
   sleep 2
 done
 # Omni /health has no JSON body; verify the served model through /v1/models.
-curl --max-time 5 -fsS http://127.0.0.1:8096/v1/models | "$python" -I -c 'import json,sys; models=json.load(sys.stdin); assert any(m.get("id")==sys.argv[1] for m in models.get("data", [])), "8096 端口不是预期模型"' "$model_name"
-echo "模型 $model_name 已启动：127.0.0.1:8096；统一接口：http://127.0.0.1/v1/audio/speech（需启动根目录总代理；请继续生成验收）。"
+curl --max-time 5 -fsS http://127.0.0.1:9004/v1/models | "$python" -I -c 'import json,sys; models=json.load(sys.stdin); assert any(m.get("id")==sys.argv[1] for m in models.get("data", [])), "9004 端口不是预期模型"' "$model_name"
+echo "模型 $model_name 已启动：127.0.0.1:9004；统一接口：http://127.0.0.1/v1/audio/speech（需启动根目录总代理；请继续生成验收）。"

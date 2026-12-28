@@ -18,7 +18,7 @@ services:
           create_host_path: false
 
     ports:
-      - "127.0.0.1:8740:8741"
+      - "127.0.0.1:9002:8741"
 
     environment:
       # 同一原生 vLLM Metal 引擎：双向读出、单向读出与 BOX 因果生成。
@@ -33,7 +33,7 @@ services:
       - --config
       - /app/model/${MODEL_SUBDIR:-snapshots/e7b32490c9d2a994bd75a4d1ea7e45716080175e}/serve_config.json
       - --vllm
-      - http://host.docker.internal:8000
+      - http://host.docker.internal:9001
       - --model
       - ${MODEL_NAME:-h2o-lightning-4b}
       - --host

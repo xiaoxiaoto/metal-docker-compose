@@ -12,7 +12,7 @@ ANE 和 streaming 同样须显式选择各自 provider 并提供绝对路径 pro
 参考 [官方模型卡](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) 与 `../higgs-tts-3/`。**不使用 vLLM-Omni，不自建 HTTP server。**
 根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh moss` 或 `./start.sh dynamic` 在冷态调用本目录 `./start.sh --prepare-only` 准备私有环境和 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存及日志保留；参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
-冷模型不在聚合模型列表中，单模型身份查询返回503且不唤醒；先查看根目录 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实转写curl，推理完成后复查身份。冷请求另留最多600秒启动预算；不要旁路8097推理，否则无法获得请求保活保证。
+冷模型不在聚合模型列表中，单模型身份查询返回503且不唤醒；先查看根目录 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实转写curl，推理完成后复查身份。冷请求另留最多600秒启动预算；不要旁路9005推理，否则无法获得请求保活保证。
 
 
 ## 为什么官方 vLLM 能运行，Metal 还需要适配？
@@ -40,18 +40,18 @@ cd composes/moss-transcribe-diarize
 ./start.sh --prepare-only
 ```
 
-`--prepare-only` 执行依赖检查、环境准备、版本检查、模型下载/验证和 plist 生成，通过 `plutil -lint` 后退出，不 bootstrap 或加载模型。已有任务或 8097 冲突仍拒绝；未提供 `VLLM_BACKEND_PYTHON` 时会调用共享准备器，安全停用全部依赖模型并删除历史环境后重建。非法参数非零退出；无参数仍准备后立即加载：
+`--prepare-only` 执行依赖检查、环境准备、版本检查、模型下载/验证和 plist 生成，通过 `plutil -lint` 后退出，不 bootstrap 或加载模型。已有任务或 9005 冲突仍拒绝；未提供 `VLLM_BACKEND_PYTHON` 时会调用共享准备器，安全停用全部依赖模型并删除历史环境后重建。非法参数非零退出；无参数仍准备后立即加载：
 
 ```bash
 cd composes/moss-transcribe-diarize
 ./start.sh
-curl -fsS http://127.0.0.1:8097/health
+curl -fsS http://127.0.0.1:9005/health
 # 根目录 ./start.sh 启动总代理后：
 curl -fsS 'http://127.0.0.1/v1/models?model=moss-transcribe-diarize'
 ./stop.sh
 ```
 
-- 模型在 macOS launchctl 中监听 `127.0.0.1:8097`；统一入口由根目录总代理提供：`http://127.0.0.1/v1/`，按 `model` 分流。本目录不再包含 Docker/Nginx 代理。Linux 容器不能使用 Apple Metal。
+- 模型在 macOS launchctl 中监听 `127.0.0.1:9005`；统一入口由根目录总代理提供：`http://127.0.0.1/v1/`，按 `model` 分流。本目录不再包含 Docker/Nginx 代理。Linux 容器不能使用 Apple Metal。
 - 根目录 dynamic 入口每次重建共享后端并重新准备本模型环境/plist，不立即加载模型。直接无参数运行本目录脚本在未提供 `VLLM_BACKEND_PYTHON` 时也调用共享准备器。兼容组以根目录 README 和 `common_env/check_versions.py` 为准；MOSS 请求仍只使用 vLLM STT，不进入 Omni pipeline。
 - 私有环境位于 `~/.local/share/local-model-backend/overlays/moss-transcribe-diarize/<fingerprint>/`，只安装本目录插件，通过 `.pth` 复用 `current` 指向的共享后端；不改 Homebrew 或统一环境的模型实现。共享基础后端位于同一根目录的 `runtime/<fingerprint>/`。
 - 新建 overlay 不运行 ensurepip；pip 和基础依赖通过明确的共享 base `.pth` 继承。准备器变化会产生新指纹，不复用旧私有 pip 环境；原有版本门禁和 `pip check` 保持不变。
@@ -126,13 +126,13 @@ model="${model_info#*$'\n'}"
 VLLM_PLUGINS=metal,moss_stt HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
   "$runtime/bin/vllm" serve "$model" \
   --served-model-name "$model_name" \
-  --trust-remote-code --host 127.0.0.1 --port 8097 \
+  --trust-remote-code --host 127.0.0.1 --port 9005 \
   --dtype bfloat16 --max-model-len 8192 --max-num-seqs 1 \
   --enforce-eager --no-enable-prefix-caching --no-enable-chunked-prefill \
   --no-async-scheduling --mm-processor-cache-gb 0
 ```
 
-此时将请求 URL 改为 `http://127.0.0.1:8097/v1/audio/transcriptions`。该诊断绕过生命周期保活，不应用于正常请求。
+此时将请求 URL 改为 `http://127.0.0.1:9005/v1/audio/transcriptions`。该诊断绕过生命周期保活，不应用于正常请求。
 
 - 模型日志：`~/Library/Logs/moss-transcribe-diarize-metal.log`
 - 错误日志：`~/Library/Logs/moss-transcribe-diarize-metal.error.log`

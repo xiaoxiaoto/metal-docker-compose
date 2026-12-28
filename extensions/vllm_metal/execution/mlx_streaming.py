@@ -6,6 +6,7 @@ format in streaming.py (Apache-2.0). Export happens only offline, after the
 source model has been loaded; this is not an out-of-core checkpoint loader.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import threading
@@ -73,13 +74,16 @@ class MLXStreamedLinear(nn.Module):
     """Native MLX GPU computation, with no resident floating projection weight."""
     metal_requires_eager = True
 
-    def __init__(self, directory, *, max_weight_bytes=disk._DEFAULT_LIMIT):
+    def __init__(self, directory, *, max_weight_bytes=disk._DEFAULT_LIMIT, prefetch=True):
         super().__init__()
         disk._positive_int(max_weight_bytes, "max_weight_bytes")
+        if type(prefetch) is not bool:
+            raise ValueError("prefetch must be boolean")
         if not mx.metal.is_available():
             raise RuntimeError("MLX streaming requires an available Metal GPU")
         object.__setattr__(self, "_lock", threading.Lock())
         object.__setattr__(self, "_directory_fd", None)
+        object.__setattr__(self, "_executor", None)
         parent, name = disk._open_parent(directory)
         try:
             fd = os.open(name, os.O_RDONLY | disk._DIRECTORY | disk._NOFOLLOW, dir_fd=parent)
@@ -95,6 +99,14 @@ class MLXStreamedLinear(nn.Module):
         object.__setattr__(self, "_manifest", manifest)
         object.__setattr__(self, "_manifest_hash", digest)
         object.__setattr__(self, "_max_weight_bytes", max_weight_bytes)
+        use_prefetch = prefetch and len(manifest["chunks"]) > 1
+        object.__setattr__(self, "_prefetch", use_prefetch)
+        if use_prefetch:
+            object.__setattr__(
+                self,
+                "_executor",
+                ThreadPoolExecutor(max_workers=1, thread_name_prefix="metal-mlx-stream-io"),
+            )
         self._set_training_mode(False)
 
     @property
@@ -123,11 +135,19 @@ class MLXStreamedLinear(nn.Module):
 
     def close(self):
         with self._lock:
+            executor = getattr(self, "_executor", None)
+            if executor is not None:
+                object.__setattr__(self, "_executor", None)
+                executor.shutdown(wait=True, cancel_futures=True)
             if self._directory_fd is not None:
                 os.close(self._directory_fd)
                 object.__setattr__(self, "_directory_fd", None)
 
     def __del__(self):
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            object.__setattr__(self, "_executor", None)
+            executor.shutdown(wait=True, cancel_futures=True)
         fd = getattr(self, "_directory_fd", None)
         if fd is not None:
             os.close(fd)
@@ -149,36 +169,49 @@ class MLXStreamedLinear(nn.Module):
                 raise ValueError("MLX streaming input must match source dtype and width and be nonempty")
             x = _inference_input(x)
             outputs = []
+            chunks = manifest["chunks"]
+            executor = self._executor if len(chunks) > 1 else None
+            next_future = (
+                executor.submit(disk._read_verified_chunk, self._directory_fd, chunks[0])
+                if executor is not None
+                else None
+            )
             with mx.stream(mx.gpu):
-                for chunk in manifest["chunks"]:
-                    fd = disk._open_file(self._directory_fd, chunk["file"])
-                    try:
-                        if os.fstat(fd).st_size != chunk["bytes"]:
-                            raise ValueError("chunk size changed")
-                        data = disk._read_bounded(fd, chunk["bytes"])
-                    finally:
-                        os.close(fd)
-                    if hashlib.sha256(data).hexdigest() != chunk["sha256"]:
-                        raise ValueError("chunk checksum mismatch")
-                    rows = chunk["row_end"] - chunk["row_start"]
-                    # BF16 is transferred as raw 16-bit storage without conversion.
-                    npdtype = np.float32 if dtype == mx.float32 else np.uint16
-                    flat = mx.array(np.frombuffer(data, dtype=npdtype))
-                    if dtype != mx.float32:
-                        flat = flat.view(dtype)
-                    n = rows * manifest["in_features"]
-                    weight = flat[:n].reshape(rows, manifest["in_features"])
-                    if manifest["bias"]:
-                        result = mx.addmm(flat[n:], x, weight.T)
-                    else:
-                        result = x @ weight.T
-                    mx.eval(result)
-                    mx.synchronize()
-                    outputs.append(result)
-                    del data, flat, weight, result
+                try:
+                    for index, chunk in enumerate(chunks):
+                        if next_future is not None:
+                            data = next_future.result()
+                            next_future = None
+                        else:
+                            data = disk._read_verified_chunk(self._directory_fd, chunk)
+                        if executor is not None and index + 1 < len(chunks):
+                            next_future = executor.submit(
+                                disk._read_verified_chunk, self._directory_fd, chunks[index + 1]
+                            )
+                        rows = chunk["row_end"] - chunk["row_start"]
+                        # BF16 is transferred as raw 16-bit storage without conversion.
+                        npdtype = np.float32 if dtype == mx.float32 else np.uint16
+                        flat = mx.array(np.frombuffer(data, dtype=npdtype))
+                        if dtype != mx.float32:
+                            flat = flat.view(dtype)
+                        n = rows * manifest["in_features"]
+                        weight = flat[:n].reshape(rows, manifest["in_features"])
+                        if manifest["bias"]:
+                            result = mx.addmm(flat[n:], x, weight.T)
+                        else:
+                            result = x @ weight.T
+                        mx.eval(result)
+                        outputs.append(result)
+                        del data, flat, weight, result
+                finally:
+                    if next_future is not None:
+                        next_future.cancel()
+                        try:
+                            next_future.result()
+                        except BaseException:
+                            pass
                 result = mx.concatenate(outputs, axis=-1) if len(outputs) > 1 else outputs[0]
                 mx.eval(result)
-                mx.synchronize()
                 return result
 
 

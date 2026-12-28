@@ -6,6 +6,7 @@ synchronized and outputs copied so neither framework can donate a live buffer.
 """
 import hashlib
 from pathlib import Path
+import time
 import mlx.core as mx
 import torch
 import threading
@@ -75,23 +76,37 @@ def _torch(value):
     if not isinstance(value, mx.array):
         raise TypeError("ANE bridge requires an MLX array")
     mx.eval(value)
-    mx.synchronize()
-    return mlx_to_torch(value, device="mps").contiguous().clone()
+    shared = mlx_to_torch(value, device="mps")
+    return shared.clone() if shared.is_contiguous() else shared.contiguous()
 
 
 def _mlx(value):
-    result = torch_to_mlx(value, copy=True)
-    mx.eval(result)
-    mx.synchronize()
-    return result
+    return torch_to_mlx(value, copy=True)
 
 
-def _native(callback):
+def _stats_snapshot(calls, handoff_seconds, total_seconds):
+    return {
+        "calls": calls,
+        "handoff_ms": round(handoff_seconds * 1000.0, 3),
+        "total_ms": round(total_seconds * 1000.0, 3),
+        "handoff_ratio": round(handoff_seconds / total_seconds, 4) if total_seconds > 0 else 0.0,
+    }
+
+
+def _native(callback, timer=None):
     def invoke(value):
-        result = callback(_mlx(value))
+        t0 = time.perf_counter()
+        mlx_input = _mlx(value)
+        t1 = time.perf_counter()
+        result = callback(mlx_input)
         if not isinstance(result, mx.array):
             raise TypeError("native callback must return an MLX array")
-        return _torch(result)
+        t2 = time.perf_counter()
+        torch_output = _torch(result)
+        t3 = time.perf_counter()
+        if timer is not None:
+            timer[0] += (t1 - t0) + (t3 - t2)
+        return torch_output
     return invoke
 
 
@@ -103,14 +118,32 @@ class DenseProjection:
         self._sources = ((weight,) if bias is None else (weight, bias),)
         self._snapshot = _snapshot(self._sources)
         self.weights = (_torch(weight), None if bias is None else _torch(bias))
+        self._calls = 0
+        self._handoff_seconds = 0.0
+        self._total_seconds = 0.0
         with torch.inference_mode():
             self.core = TorchProjection(*self.weights, scope=scope, precision="fp16",
                                         _benchmark=benchmark, _staged_policy=policy)
 
     def __call__(self, x, *, native, context=None):
         _check_sources(self._sources, self._snapshot)
+        t_start = time.perf_counter()
+        timer = [0.0]
         with torch.inference_mode():
-            return _mlx(self.core(_torch(x), native=_native(native), context=context))
+            t0 = time.perf_counter()
+            torch_x = _torch(x)
+            t1 = time.perf_counter()
+            out = self.core(torch_x, native=_native(native, timer), context=context)
+            t2 = time.perf_counter()
+            mlx_out = _mlx(out)
+            t3 = time.perf_counter()
+        self._calls += 1
+        self._handoff_seconds += (t1 - t0) + (t3 - t2) + timer[0]
+        self._total_seconds += t3 - t_start
+        return mlx_out
+
+    def bridge_stats(self):
+        return _stats_snapshot(self._calls, self._handoff_seconds, self._total_seconds)
 
     def set_benchmark_chunks(self, chunks):
         self.core.set_benchmark_chunks(chunks)
@@ -139,6 +172,9 @@ class TiledDenseSwiGLU:
         self._snapshot = _snapshot(self._sources)
         self.weights = tuple(tuple(_torch(value) for value in layer) for layer in self._sources)
         self._lock = threading.Lock()
+        self._calls = 0
+        self._handoff_seconds = 0.0
+        self._total_seconds = 0.0
         identity = ffn_scope(scope, self._sources, kind="tiled")
         with torch.inference_mode():
             self.core = TorchTiled(self.weights, scope=identity, precision="fp16", _benchmark=benchmark)
@@ -153,7 +189,9 @@ class TiledDenseSwiGLU:
 
     def __call__(self, index, x, *, native, context=None):
         _check_sources(self._sources, self._snapshot)
-        callback = _native(native)
+        t_start = time.perf_counter()
+        timer = [0.0]
+        callback = _native(native, timer)
         with self._lock, torch.inference_mode():
             group = self.core._group
             if group is not None:
@@ -168,10 +206,23 @@ class TiledDenseSwiGLU:
                     return torch.zeros_like(value)
                 group.native = tile_native
             try:
-                return _mlx(self.core(index, _torch(x), native=callback, context=context))
+                t0 = time.perf_counter()
+                torch_x = _torch(x)
+                t1 = time.perf_counter()
+                out = self.core(index, torch_x, native=callback, context=context)
+                t2 = time.perf_counter()
+                mlx_out = _mlx(out)
+                t3 = time.perf_counter()
             finally:
                 if group is not None:
                     del group.native
+            self._calls += 1
+            self._handoff_seconds += (t1 - t0) + (t3 - t2) + timer[0]
+            self._total_seconds += t3 - t_start
+            return mlx_out
+
+    def bridge_stats(self):
+        return _stats_snapshot(self._calls, self._handoff_seconds, self._total_seconds)
 
     def set_benchmark_chunks(self, chunks):
         if not self.core._benchmark or not self.core._audit or type(chunks) is not int or chunks < 0:
@@ -204,6 +255,9 @@ class DenseSwiGLU:
         self.weights = tuple(tuple(_torch(value) for value in pair) for pair in self._sources)
         self._lock = threading.Lock()
         self._audited = False
+        self._calls = 0
+        self._handoff_seconds = 0.0
+        self._total_seconds = 0.0
         identity = ffn_scope(scope, self._sources, kind="packed")
         with torch.inference_mode():
             self.core = _PackedCore(self.weights, scope=identity, precision="fp16", _benchmark=benchmark)
@@ -212,12 +266,27 @@ class DenseSwiGLU:
         _check_sources(self._sources, self._snapshot)
         if self._audited and (index, x.shape[0], self.core._benchmark_chunks, context) not in self.core.checks:
             raise RuntimeError("timed execution requires an audited FFN shape")
+        t_start = time.perf_counter()
+        timer = [0.0]
         with self._lock, torch.inference_mode():
-            self.core.callback = _native(native)
+            self.core.callback = _native(native, timer)
             try:
-                return _mlx(self.core(index, _torch(x), context=context))
+                t0 = time.perf_counter()
+                torch_x = _torch(x)
+                t1 = time.perf_counter()
+                out = self.core(index, torch_x, context=context)
+                t2 = time.perf_counter()
+                mlx_out = _mlx(out)
+                t3 = time.perf_counter()
             finally:
                 self.core.callback = None
+            self._calls += 1
+            self._handoff_seconds += (t1 - t0) + (t3 - t2) + timer[0]
+            self._total_seconds += t3 - t_start
+            return mlx_out
+
+    def bridge_stats(self):
+        return _stats_snapshot(self._calls, self._handoff_seconds, self._total_seconds)
 
     def set_benchmark_chunks(self, chunks):
         if self._audited or not self.core._benchmark or type(chunks) is not int or chunks < 0:

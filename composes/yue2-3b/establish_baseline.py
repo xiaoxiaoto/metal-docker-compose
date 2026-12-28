@@ -876,7 +876,7 @@ def run_baseline(mode, base_url, model, sample, output, probe, *, save_npy=False
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("off", "full", "all"), default="all")
-    parser.add_argument("--url", default="http://127.0.0.1:8096")
+    parser.add_argument("--url", default="http://127.0.0.1:9004")
     parser.add_argument("--plist", type=Path, default=DEFAULT_PLIST)
     parser.add_argument(
         "--output",

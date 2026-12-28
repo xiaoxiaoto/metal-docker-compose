@@ -1,0 +1,914 @@
+diff --git a/engine/audio_vae/dac.py b/engine/audio_vae/dac.py
+index 66341bc..bffe6fe 100644
+--- a/engine/audio_vae/dac.py
++++ b/engine/audio_vae/dac.py
+@@ -269,6 +269,8 @@ class DacAudioVAE(nn.Module):
+         self.decoder = None
+         if torch.cuda.is_available():
+             torch.cuda.empty_cache()
++        elif torch.backends.mps.is_available():
++            torch.mps.empty_cache()
+ 
+ 
+ def _resolve_assets(path: str, subfolder: str | None) -> tuple[Path, Path]:
+diff --git a/engine/text_encoder/t5gemma.py b/engine/text_encoder/t5gemma.py
+index 5e19d47..c382596 100644
+--- a/engine/text_encoder/t5gemma.py
++++ b/engine/text_encoder/t5gemma.py
+@@ -189,6 +189,8 @@ class T5GemmaTextEncoder:
+         self.tokenizer = None
+         if torch.cuda.is_available():
+             torch.cuda.empty_cache()
++        elif torch.backends.mps.is_available():
++            torch.mps.empty_cache()
+ 
+     @classmethod
+     def from_config(cls, config: dict) -> T5GemmaTextEncoder:
+diff --git a/engine/transformer/__init__.py b/engine/transformer/__init__.py
+index a3036ee..a95bd35 100644
+--- a/engine/transformer/__init__.py
++++ b/engine/transformer/__init__.py
+@@ -7,13 +7,19 @@ from .base import (
+     ViduS3RefinerOutput,
+ )
+ from .backbone.dense import ViduS3AvatarMiniBackbone, ViduS3EditingMiniBackbone
+-from .backbone.moe import ViduS3AvatarProBackbone, ViduS3EditingProBackbone
+ from .factory import build_vidu_s3_model, build_vidu_s3_processor
+ from .models.dense_backbone import ViduS3DenseBackbone
+ from .models.dense_refiner import ViduS3DenseRefiner
+-from .models.moe_backbone import ViduS3MoEBackbone
+ from .refiner.dense import ViduS3AvatarRefiner, ViduS3EditingRefiner
+ 
++try:
++    from .backbone.moe import ViduS3AvatarProBackbone, ViduS3EditingProBackbone
++    from .models.moe_backbone import ViduS3MoEBackbone
++except ImportError:
++    ViduS3AvatarProBackbone = None
++    ViduS3EditingProBackbone = None
++    ViduS3MoEBackbone = None
++
+ __all__ = [
+     "ViduS3AvatarBackboneRequest",
+     "ViduS3AvatarMiniBackbone",
+diff --git a/engine/transformer/factory.py b/engine/transformer/factory.py
+index cbe04a7..0687be2 100644
+--- a/engine/transformer/factory.py
++++ b/engine/transformer/factory.py
+@@ -1,21 +1,30 @@
+ from __future__ import annotations
+ 
+ from .backbone.dense import ViduS3AvatarMiniBackbone, ViduS3EditingMiniBackbone
+-from .backbone.moe import ViduS3AvatarProBackbone, ViduS3EditingProBackbone
+ from .models.dense_backbone import ViduS3DenseBackbone
+ from .models.dense_refiner import ViduS3DenseRefiner
+-from .models.moe_backbone import ViduS3MoEBackbone
+ from .refiner.dense import ViduS3AvatarRefiner, ViduS3EditingRefiner
+ 
+ TASKS = ("avatar", "editing")
+-BACKBONES = {
+-    ("pro", "avatar"): ViduS3AvatarProBackbone,
+-    ("pro", "editing"): ViduS3EditingProBackbone,
+-    ("mini", "avatar"): ViduS3AvatarMiniBackbone,
+-    ("mini", "editing"): ViduS3EditingMiniBackbone,
+-}
+ REFINERS = {"avatar": ViduS3AvatarRefiner, "editing": ViduS3EditingRefiner}
+-MODELS = {"pro": ViduS3MoEBackbone, "mini": ViduS3DenseBackbone}
++
++
++def _resolve_backbone_processor(variant: str, task: str):
++    if variant == "mini":
++        return ViduS3AvatarMiniBackbone if task == "avatar" else ViduS3EditingMiniBackbone
++    if variant == "pro":
++        from .backbone.moe import ViduS3AvatarProBackbone, ViduS3EditingProBackbone
++        return ViduS3AvatarProBackbone if task == "avatar" else ViduS3EditingProBackbone
++    return None
++
++
++def _resolve_backbone_model(variant: str):
++    if variant == "mini":
++        return ViduS3DenseBackbone
++    if variant == "pro":
++        from .models.moe_backbone import ViduS3MoEBackbone
++        return ViduS3MoEBackbone
++    return None
+ 
+ 
+ def build_vidu_s3_processor(config: dict, task: str = "avatar"):
+@@ -29,7 +38,7 @@ def build_vidu_s3_processor(config: dict, task: str = "avatar"):
+     if role != "backbone":
+         raise ValueError(f"unknown role: {role!r}")
+     variant = config.get("variant", "pro")
+-    processor = BACKBONES.get((variant, task))
++    processor = _resolve_backbone_processor(variant, task)
+     if processor is None:
+         raise ValueError(f"unknown backbone variant: {variant!r}")
+     return processor.from_config(config, task=task)
+@@ -46,7 +55,7 @@ def build_vidu_s3_model(config: dict, task: str = "avatar"):
+     if role != "backbone":
+         raise ValueError(f"unknown role: {role!r}")
+     variant = config.get("variant", "pro")
+-    model = MODELS.get(variant)
++    model = _resolve_backbone_model(variant)
+     if model is None:
+         raise ValueError(f"unknown backbone variant: {variant!r}")
+     return model.from_config(config, task=task)
+diff --git a/engine/transformer/models/dense_backbone.py b/engine/transformer/models/dense_backbone.py
+index e38704b..739ebaa 100644
+--- a/engine/transformer/models/dense_backbone.py
++++ b/engine/transformer/models/dense_backbone.py
+@@ -178,7 +178,6 @@ class ViduS3DenseBackbone(nn.Module):
+         return cls(task=task, **options)
+ 
+     @torch.inference_mode()
+-    @torch.autocast("cuda", enabled=False)
+     def infer(self, request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest) -> ViduS3BackboneOutput:
+         if self.task == "editing":
+             return self.infer_editing(request)
+diff --git a/engine/transformer/models/dense_refiner.py b/engine/transformer/models/dense_refiner.py
+index 21c07ce..4850804 100644
+--- a/engine/transformer/models/dense_refiner.py
++++ b/engine/transformer/models/dense_refiner.py
+@@ -61,8 +61,8 @@ class ViduS3DenseRefiner(nn.Module):
+         if device is None:
+             device = "cuda"
+         self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+-        if self.device.type != "cuda":
+-            raise ValueError("Refiner requires a CUDA device")
++        if self.device.type not in ("cuda", "mps", "cpu"):
++            raise ValueError(f"Unsupported Refiner device: {self.device}")
+         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
+         self.cp_group = cp_group
+ 
+@@ -175,7 +175,10 @@ class ViduS3DenseRefiner(nn.Module):
+                 frame = new[0, :, offset]
+                 noise = torch.randn(frame.shape, generator=generator, device=self.device, dtype=torch.float32)
+                 frame.copy_(0.5 * frame + 0.5 * noise)
+-            velocity = self.forward_cuda_graph(state, audio, first=first)
++            if self.device.type == "cuda":
++                velocity = self.forward_cuda_graph(state, audio, first=first)
++            else:
++                velocity = self.forward_with_positions(state, audio, self.prepare_positions(state, audio))
+             new.sub_(0.5 * velocity[:, :, prefix:])
+         self.previous_lr = video[:, :, -1:].clone()
+         self.dac_tail = None if dac is None else dac[..., -2:].clone()
+@@ -285,7 +288,7 @@ class ViduS3DenseRefiner(nn.Module):
+         return RefinerGraph(key, graph, state, audio_ref, positions, velocity)
+ 
+     def clear_cuda_graphs(self) -> None:
+-        if self.graph_replay_stream is not None:
++        if self.graph_replay_stream is not None and torch.cuda.is_available():
+             torch.cuda.synchronize(self.graph_replay_stream.device)
+         self.forward_graphs.clear()
+         self.graph_geometry = None
+diff --git a/engine/transformer/modules/attention.py b/engine/transformer/modules/attention.py
+index 9d22d1d..bedede5 100644
+--- a/engine/transformer/modules/attention.py
++++ b/engine/transformer/modules/attention.py
+@@ -1,12 +1,16 @@
+-"""Attention for Avatar and Refiner, with FlashAttention on data center Blackwell."""
++"""Attention for Avatar and Refiner, with Metal MPS SDPA and CUDA Flash/Sage backends."""
+ 
+ import torch
+-from flash_attn import flash_attn_func
+-from sageattention import sageattn_qk_int8_pv_fp8_cuda, sageattn_qk_int8_pv_fp8_cuda_sm90
+ from torch import Tensor
+ 
+ 
+ def sage_attention(q: Tensor, k: Tensor, v: Tensor, *, tensor_layout: str = "NHD") -> Tensor:
++    if q.device.type != "cuda":
++        from vidu_s3_metal.metal_ops import mps_attention
++        return mps_attention(q, k, v, tensor_layout=tensor_layout)
++    from flash_attn import flash_attn_func
++    from sageattention import sageattn_qk_int8_pv_fp8_cuda, sageattn_qk_int8_pv_fp8_cuda_sm90
++
+     capability = torch.cuda.get_device_capability(q.device)
+     with torch.cuda.device(q.device):
+         if capability == (9, 0):
+diff --git a/engine/transformer/modules/dense.py b/engine/transformer/modules/dense.py
+index 81483e4..72a8c7a 100644
+--- a/engine/transformer/modules/dense.py
++++ b/engine/transformer/modules/dense.py
+@@ -6,7 +6,12 @@ from typing import NamedTuple
+ 
+ import torch
+ import torch.distributed as dist
+-from flash_attn import flash_attn_func
++def flash_attn_func(q, k, v, causal=False):
++    if q.device.type != "cuda":
++        from vidu_s3_metal.metal_ops import mps_attention
++        return mps_attention(q, k, v, tensor_layout="NHD")
++    from flash_attn import flash_attn_func as _cuda_flash_attn_func
++    return _cuda_flash_attn_func(q, k, v, causal=causal)
+ from torch import Tensor, nn
+ from torch.nn import functional as F
+ 
+diff --git a/engine/transformer/triton_ops/int8.py b/engine/transformer/triton_ops/int8.py
+index f23f731..4e8b208 100644
+--- a/engine/transformer/triton_ops/int8.py
++++ b/engine/transformer/triton_ops/int8.py
+@@ -1,149 +1,13 @@
+-"""Groupwise W8A8 linear projection with INT32 dots and FP32 accumulation."""
+-
+-import torch
+-import triton
+-import triton.language as tl
+-from torch import Tensor
+-from triton.language.extra.cuda import libdevice
+-
+-
+-@triton.jit
+-def maximum_with_nan(left, right):
+-    return tl.maximum(left, right, propagate_nan=tl.PropagateNan.ALL)
+-
+-
+-@triton.jit
+-def quantize_groups(
+-    X, QUANTIZED, SCALES,
+-    M: tl.constexpr, K: tl.constexpr, GROUPS: tl.constexpr, GROUP_SIZE: tl.constexpr,
+-    BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
+-):
+-    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+-    group = tl.program_id(1).to(tl.int64)
+-    lanes = tl.arange(0, BLOCK_K)
+-    columns = group * GROUP_SIZE + lanes
+-    valid = (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE)
+-    offsets = rows[:, None] * K + columns[None, :]
+-    values = tl.load(X + offsets, valid, other=0).to(tl.float32)
+-    amax = tl.reduce(tl.abs(values), axis=1, combine_fn=maximum_with_nan)
+-    scale = tl.maximum(amax, 1.0e-6, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
+-    quantized = libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
+-    quantized = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
+-    tl.store(QUANTIZED + offsets, quantized, valid)
+-    tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
+-
+-
+-@triton.jit
+-def grouped_matmul(
+-    QUANTIZED, ACT_SCALES, WEIGHT, WEIGHT_SCALES, OUTPUT,
+-    M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+-    GROUPS: tl.constexpr, GROUP_SIZE: tl.constexpr,
+-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+-):
+-    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+-    columns = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+-    lanes = tl.arange(0, BLOCK_K)
+-    accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
+-    for group in range(GROUPS):
+-        k = group * GROUP_SIZE + lanes
+-        a = tl.load(QUANTIZED + rows[:, None] * K + k[None, :],
+-                    (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE), other=0)
+-        b = tl.load(WEIGHT + columns[None, :] * K + k[:, None],
+-                    (columns[None, :] < N) & (lanes[:, None] < GROUP_SIZE), other=0)
+-        dot = tl.dot(a, b, out_dtype=tl.int32)
+-        act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
+-        weight_scale = tl.load(WEIGHT_SCALES + columns * GROUPS + group, columns < N, other=0)
+-        # Each K group has its own scale. Match addcmul(dot, a_scale * w_scale)
+-        # in the original group order, rather than scaling one full-K dot.
+-        scale = act_scale[:, None] * weight_scale[None, :]
+-        accumulator = tl.fma(dot.to(tl.float32), scale, accumulator)
+-    tl.store(OUTPUT + rows[:, None] * N + columns[None, :], accumulator,
+-             (rows[:, None] < M) & (columns[None, :] < N))
+-
+-
+-def quantize_rows(flat: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
+-    m, k = flat.shape
+-    groups = k // group_size
+-    quantized = torch.empty((m, k), device=flat.device, dtype=torch.int8)
+-    scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
+-    if m:
+-        block_k = max(32, triton.next_power_of_2(group_size))
+-        quantize_groups[(triton.cdiv(m, 16), groups)](
+-            flat, quantized, scales, m, k, groups, group_size, 16, block_k,
+-            num_warps=4, enable_fp_fusion=False,
+-        )
+-    return quantized, scales
+-
+-
+-def int8_quantize_groups(x: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
+-    """Quantize flattened rows and return INT8 activations with FP32 group scales."""
+-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+-        raise ValueError("INT8 linear requires CUDA FP16, BF16 or FP32 activations")
+-    if x.ndim < 1 or min(group_size, x.shape[-1]) < 1 or x.shape[-1] % group_size:
+-        raise ValueError("INT8 activation width must divide into whole groups")
+-    with torch.cuda.device(x.device):
+-        return quantize_rows(x.reshape(-1, x.shape[-1]).contiguous(), group_size)
+-
+-
+-def weight_layout(weight: Tensor, weight_scale: Tensor, width: int, device: torch.device) -> tuple[int, int]:
+-    if weight.ndim != 2 or weight_scale.ndim != 2:
+-        raise ValueError("INT8 weights and scales must be two-dimensional")
+-    n, k = weight.shape
+-    groups = weight_scale.shape[1]
+-    if min(n, k, groups) < 1 or weight_scale.shape[0] != n or k % groups or width != k:
+-        raise ValueError("INT8 weight/scale shapes must match the input and divide K into whole groups")
+-    for tensor, dtype in ((weight, torch.int8), (weight_scale, torch.float32)):
+-        if tensor.device != device or tensor.dtype != dtype or not tensor.is_contiguous():
+-            raise ValueError("INT8 weights/scales must have their declared dtype, be contiguous and share x's device")
+-    return n, groups
+-
+-
+-def int8_matmul(quantized, scales, weight, weight_scale, output):
+-    m, k = quantized.shape
+-    n, groups = weight_scale.shape
+-    group_size = k // groups
+-    block_k = max(32, triton.next_power_of_2(group_size))
+-    block_m, block_n, warps = 16, 64, 4
+-    if min(m, n) >= 128 and block_k <= 128:
+-        block_m, block_n, warps = (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
+-    grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
+-        quantized, scales, weight, weight_scale, output, m, n, k, groups, group_size,
+-        block_m, block_n, block_k, num_warps=warps, num_stages=2, enable_fp_fusion=False,
+-    )
+-
+-
+-def int8_linear_prequantized(
+-    quantized: Tensor, scales: Tensor, weight: Tensor, weight_scale: Tensor, *, dtype: torch.dtype,
+-) -> Tensor:
+-    """Project contiguous INT8 rows with their original FP32 group scales."""
+-    if (quantized.ndim != 2 or not quantized.is_cuda or quantized.dtype != torch.int8
+-            or not quantized.is_contiguous() or dtype not in (torch.float16, torch.bfloat16, torch.float32)):
+-        raise ValueError("INT8 projection requires contiguous CUDA INT8 rows and a floating-point output dtype")
+-    m, k = quantized.shape
+-    n, groups = weight_layout(weight, weight_scale, k, quantized.device)
+-    if (scales.shape != (m, groups) or scales.dtype != torch.float32 or scales.device != quantized.device
+-            or not scales.is_contiguous()):
+-        raise ValueError("INT8 activation scales must be contiguous FP32 [M,K/G] on the rows' device")
+-    output = torch.empty((m, n), device=quantized.device, dtype=dtype)
+-    if m:
+-        with torch.cuda.device(quantized.device):
+-            int8_matmul(quantized, scales, weight, weight_scale, output)
+-    return output
+-
+-
+-def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
+-    """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
+-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+-        raise ValueError("INT8 linear requires CUDA FP16, BF16 or FP32 activations")
+-    if x.ndim < 1:
+-        raise ValueError("INT8 weights and scales must be two-dimensional")
+-    k = x.shape[-1]
+-    n, groups = weight_layout(weight, weight_scale, k, x.device)
+-    flat = x.reshape(-1, k).contiguous()
+-    m = flat.shape[0]
+-    output = torch.empty((m, n), device=x.device, dtype=x.dtype)
+-    if m:
+-        with torch.cuda.device(x.device):
+-            quantized, scales = quantize_rows(flat, k // groups)
+-            int8_matmul(quantized, scales, weight, weight_scale, output)
+-    return output.reshape(*x.shape[:-1], n)
++"""Groupwise W8A8 linear projection with Metal MPS / CPU fallback."""
++
++from vidu_s3_metal.metal_ops import (
++    int8_linear,
++    int8_linear_prequantized,
++    int8_quantize_groups,
++)
++
++__all__ = [
++    "int8_linear",
++    "int8_linear_prequantized",
++    "int8_quantize_groups",
++]
+diff --git a/engine/transformer/triton_ops/refiner_affine.py b/engine/transformer/triton_ops/refiner_affine.py
+index f52b9a3..52ab1ee 100644
+--- a/engine/transformer/triton_ops/refiner_affine.py
++++ b/engine/transformer/triton_ops/refiner_affine.py
+@@ -1,73 +1,5 @@
+-"""Elementwise post-RMS modulation for the INT8 Refiner."""
++"""Elementwise post-RMS modulation for the INT8 Refiner on Metal MPS / CPU."""
+ 
+-import torch
+-import triton
+-import triton.language as tl
+-from torch import Tensor
++from vidu_s3_metal.metal_ops import refiner_affine
+ 
+-
+-@triton.jit
+-def refiner_affine_kernel(
+-    X, INVERSE, MODULATION, SELECTOR, RESIDUAL, OUT,
+-    H, TILES_PER_ROW: tl.constexpr, HAS_TAIL: tl.constexpr,
+-    X_BATCH: tl.constexpr, X_ROW: tl.constexpr, X_COL: tl.constexpr,
+-    INVERSE_BATCH: tl.constexpr, INVERSE_ROW: tl.constexpr,
+-    MOD_ROW: tl.constexpr, MOD_COL: tl.constexpr, SELECTOR_ROW: tl.constexpr,
+-    RES_BATCH: tl.constexpr, RES_ROW: tl.constexpr, RES_COL: tl.constexpr,
+-    OUT_BATCH: tl.constexpr, OUT_ROW: tl.constexpr, OUT_COL: tl.constexpr,
+-    ADD_RESIDUAL: tl.constexpr, HAS_SELECTOR: tl.constexpr, BLOCK: tl.constexpr,
+-):
+-    tile = tl.program_id(0)
+-    batch = tl.program_id(1).to(tl.int64)
+-    token = (tile // TILES_PER_ROW).to(tl.int64)
+-    col = (tile % TILES_PER_ROW).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+-    if HAS_TAIL:
+-        valid = col < H
+-    else:
+-        valid = tl.full((BLOCK,), True, tl.int1)
+-    value = tl.load(X + batch * X_BATCH + token * X_ROW + col * X_COL, valid, other=0).to(tl.float32)
+-    inverse = tl.load(INVERSE + batch * INVERSE_BATCH + token * INVERSE_ROW)
+-    normalized = value * inverse
+-    modulation = MODULATION
+-    if HAS_SELECTOR:
+-        index = tl.load(SELECTOR + token * SELECTOR_ROW).to(tl.int64)
+-        modulation = modulation + index * MOD_ROW
+-    scaled = normalized * tl.load(modulation + col * MOD_COL, valid, other=0)
+-    delta = scaled.to(tl.bfloat16, fp_downcast_rounding="rtne")
+-    if ADD_RESIDUAL:
+-        original = tl.load(
+-            RESIDUAL + batch * RES_BATCH + token * RES_ROW + col * RES_COL, valid, other=0,
+-        ).to(tl.float32)
+-        delta = (original + delta.to(tl.float32)).to(tl.bfloat16, fp_downcast_rounding="rtne")
+-    tl.store(OUT + batch * OUT_BATCH + token * OUT_ROW + col * OUT_COL, delta, valid)
+-
+-
+-def refiner_affine(
+-    x: Tensor, modulation: Tensor, residual: Tensor | None = None, *, selector: Tensor | None = None,
+-) -> Tensor:
+-    """Modulate CUDA BF16 [B,Tlocal,H] rows using FP32 modulation.
+-
+-    Supply one [H] row, or a [2,H] table with a local integer [Tlocal] selector (0 or 1) shared across batches.
+-    """
+-    out = torch.empty_like(x)
+-    batch, tokens, hidden = x.shape
+-    if not tokens or not hidden:
+-        return out
+-
+-    value = x.float()
+-    inverse = torch.rsqrt(value.square().mean(dim=-1, keepdim=True) + 1e-6)
+-    block = 1024
+-    tiles_per_row = triton.cdiv(hidden, block)
+-    original = x if residual is None else residual
+-    with torch.cuda.device(x.device):
+-        refiner_affine_kernel[(tokens * tiles_per_row, batch)](
+-            x, inverse, modulation, modulation if selector is None else selector, original, out,
+-            hidden, tiles_per_row, hidden % block != 0,
+-            x.stride(0), x.stride(1), x.stride(2), inverse.stride(0), inverse.stride(1),
+-            modulation.stride(0) if selector is not None else 0, modulation.stride(-1),
+-            selector.stride(0) if selector is not None else 0,
+-            original.stride(0), original.stride(1), original.stride(2), out.stride(0), out.stride(1), out.stride(2),
+-            residual is not None, selector is not None, block,
+-            num_warps=4, enable_fp_fusion=False,
+-        )
+-    return out
++__all__ = ["refiner_affine"]
+diff --git a/engine/transformer/triton_ops/refiner_swiglu.py b/engine/transformer/triton_ops/refiner_swiglu.py
+index 198689c..f17dbc9 100644
+--- a/engine/transformer/triton_ops/refiner_swiglu.py
++++ b/engine/transformer/triton_ops/refiner_swiglu.py
+@@ -1,58 +1,5 @@
+-"""SwiGLU and FC2 activation quantization for the INT8 Refiner."""
++"""SwiGLU and FC2 projection for the INT8 Refiner on Metal MPS / CPU."""
+ 
+-import torch
+-import triton
+-import triton.language as tl
+-from torch import Tensor
+-from triton.language.extra.cuda import libdevice
++from vidu_s3_metal.metal_ops import refiner_swiglu
+ 
+-from . import int8
+-from .int8 import maximum_with_nan
+-
+-
+-@triton.jit
+-def swiglu_quantize(
+-    GATE_UP, QUANTIZED, SCALES,
+-    M: tl.constexpr, K: tl.constexpr, GROUPS: tl.constexpr,
+-    PACKED_ROW: tl.constexpr, PACKED_COL: tl.constexpr,
+-    BLOCK_M: tl.constexpr, GROUP_SIZE: tl.constexpr,
+-):
+-    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+-    group = tl.program_id(1).to(tl.int64)
+-    columns = group * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
+-    offsets = rows[:, None] * K + columns[None, :]
+-    packed_offsets = rows[:, None] * PACKED_ROW + columns[None, :] * PACKED_COL
+-    valid = rows[:, None] < M
+-    gate = tl.load(GATE_UP + packed_offsets, valid, other=0).to(tl.float32)
+-    up = tl.load(GATE_UP + packed_offsets + K * PACKED_COL, valid, other=0).to(tl.float32)
+-    silu = tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
+-    hidden = (silu * up).to(tl.bfloat16, fp_downcast_rounding="rtne")
+-    values = hidden.to(tl.float32)
+-    amax = tl.reduce(tl.abs(values), axis=1, combine_fn=maximum_with_nan)
+-    scale = tl.maximum(amax, 1.0e-6, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
+-    quantized = libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
+-    quantized = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
+-    tl.store(QUANTIZED + offsets, quantized, valid)
+-    tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
+-
+-
+-def refiner_swiglu(x: Tensor, mlp) -> Tensor:
+-    """Fuse BF16 SwiGLU and G64 activation quantization for an INT8 GatedMLP."""
+-    packed = mlp.linear_fc1(x)
+-    packed = packed.reshape(-1, packed.shape[-1])
+-    fc2 = mlp.linear_fc2
+-    m, packed_width = packed.shape
+-    k = packed_width // 2
+-    n, groups = fc2.weight_scale.shape
+-    output = torch.empty((m, n), device=x.device, dtype=x.dtype)
+-    if m:
+-        quantized = torch.empty((m, k), device=x.device, dtype=torch.int8)
+-        scales = torch.empty((m, groups), device=x.device, dtype=torch.float32)
+-        with torch.cuda.device(x.device):
+-            swiglu_quantize[(triton.cdiv(m, 16), groups)](
+-                packed, quantized, scales, m, k, groups, packed.stride(0), packed.stride(1),
+-                16, 64, num_warps=4, enable_fp_fusion=False,
+-            )
+-            int8.int8_matmul(quantized, scales, fc2.weight, fc2.weight_scale, output)
+-    output = output.reshape(*x.shape[:-1], n)
+-    return output if fc2.bias is None else output + fc2.bias
++__all__ = ["refiner_swiglu"]
+diff --git a/engine/transformer/triton_ops/rope.py b/engine/transformer/triton_ops/rope.py
+index 5939a91..faaafb6 100644
+--- a/engine/transformer/triton_ops/rope.py
++++ b/engine/transformer/triton_ops/rope.py
+@@ -1,207 +1,15 @@
+-"""CUDA RoPE tables and split-half rotations for video, audio and segment IDs."""
+-
+-import math
+-from collections.abc import Sequence
+-from typing import NamedTuple
+-
+-import torch
+-import triton
+-import triton.language as tl
+-from torch import Tensor
+-from triton.language.extra.cuda import libdevice
+-
+-
+-class RotaryPhases(NamedTuple):
+-    cos: Tensor
+-    sin: Tensor
+-    widths: tuple[int, ...]
+-
+-
+-@triton.jit
+-def build_phases(
+-    COS, SIN, START,
+-    TOKENS: tl.constexpr, WIDTHS: tl.constexpr, GRIDS: tl.constexpr,
+-    MODE: tl.constexpr, PINNED: tl.constexpr, INVERSE_TIME: tl.constexpr,
+-    LOG_BASE: tl.constexpr, BLOCK: tl.constexpr,
+-):
+-    tl.static_assert(MODE == "exp2" or MODE == "pow" or MODE == "exp")
+-    rotary_width: tl.constexpr = WIDTHS[0] if len(WIDTHS) == 1 else WIDTHS[0] + WIDTHS[1] + WIDTHS[2]
+-    half_width: tl.constexpr = rotary_width // 2
+-    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+-    token, pair = offsets // half_width, offsets % half_width
+-    if len(WIDTHS) == 3:
+-        first = pair < WIDTHS[0] // 2
+-        second = pair < (WIDTHS[0] + WIDTHS[1]) // 2
+-        local_pair = tl.where(first, pair, tl.where(second, pair - WIDTHS[0] // 2,
+-                                                   pair - (WIDTHS[0] + WIDTHS[1]) // 2))
+-        inverse_width = tl.where(first, 1.0 / WIDTHS[0],
+-                                 tl.where(second, 1.0 / WIDTHS[1], 1.0 / WIDTHS[2]))
+-    else:
+-        local_pair = pair
+-        inverse_width = 1.0 / WIDTHS[0]
+-
+-    if len(GRIDS):
+-        time = tl.full((BLOCK,), 0, tl.int64)
+-        y = tl.full((BLOCK,), 0, tl.int64)
+-        x = tl.full((BLOCK,), 0, tl.int64)
+-        offset = 0
+-        frame_start = tl.cast(START, tl.int64)
+-        for i in tl.static_range(len(GRIDS)):
+-            frames, height, width = GRIDS[i]
+-            local = token - offset
+-            inside = (local >= 0) & (local < frames * height * width)
+-            if not PINNED:
+-                time = tl.where(inside, local // (height * width) + frame_start, time)
+-            y = tl.where(inside, (local // width) % height, y)
+-            x = tl.where(inside, local % width, x)
+-            offset += frames * height * width
+-            frame_start += frames
+-        position = tl.where(first, time, tl.where(second, y, x)).to(tl.float32)
+-    else:
+-        position = (token + START).to(tl.float32) * INVERSE_TIME
+-
+-    # Retain the original family-specific FP32 operation order. In particular,
+-    # tensor / scalar in PyTorch CUDA multiplies by a rounded reciprocal.
+-    index = local_pair.to(tl.float32)
+-    if MODE == "exp2":
+-        frequency = libdevice.exp2((-16.0 * index) * inverse_width)
+-    elif MODE == "pow":
+-        exponent = (2.0 * index) * inverse_width
+-        frequency = tl.div_rn(1.0, libdevice.pow(256.0, exponent))
+-    else:
+-        exponent = (-2.0 * index) * inverse_width
+-        frequency = libdevice.exp(exponent * LOG_BASE)
+-    angle = position * frequency
+-    tl.store(COS + offsets, libdevice.cos(angle), offsets < TOKENS * half_width)
+-    tl.store(SIN + offsets, libdevice.sin(angle), offsets < TOKENS * half_width)
+-
+-
+-@triton.jit
+-def rotate(
+-    X, COS, SIN, OUTPUT,
+-    NUMEL: tl.constexpr, TOKENS: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr,
+-    X_STRIDES: tl.constexpr, COS_STRIDES: tl.constexpr, SIN_STRIDES: tl.constexpr,
+-    WIDTHS: tl.constexpr, TOKEN_MAJOR: tl.constexpr, BROADCAST: tl.constexpr,
+-    FUSED: tl.constexpr, LOW_PRECISION: tl.constexpr, BLOCK: tl.constexpr,
+-):
+-    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+-    channel, row = offsets % DIM, offsets // DIM
+-    if TOKEN_MAJOR:
+-        token, head = row // HEADS, row % HEADS
+-        base = token.to(tl.int64) * X_STRIDES[0] + head.to(tl.int64) * X_STRIDES[1]
+-    else:
+-        token = row % TOKENS
+-        head = (row // TOKENS) % HEADS
+-        batch = row // (TOKENS * HEADS)
+-        base = (batch.to(tl.int64) * X_STRIDES[0] + head.to(tl.int64) * X_STRIDES[1]
+-                + token.to(tl.int64) * X_STRIDES[2])
+-
+-    if len(WIDTHS) == 3:
+-        first_axis = channel < WIDTHS[0]
+-        second_axis = channel < WIDTHS[0] + WIDTHS[1]
+-        axis_start = tl.where(first_axis, 0, tl.where(second_axis, WIDTHS[0], WIDTHS[0] + WIDTHS[1]))
+-        width = tl.where(first_axis, WIDTHS[0], tl.where(second_axis, WIDTHS[1], WIDTHS[2]))
+-    else:
+-        axis_start = 0
+-        width = WIDTHS[0]
+-    local = channel - axis_start
+-    first_half = local < width // 2
+-    rotary_width: tl.constexpr = WIDTHS[0] if len(WIDTHS) == 1 else WIDTHS[0] + WIDTHS[1] + WIDTHS[2]
+-    rotating = channel < rotary_width
+-    partner = tl.where(first_half, channel + width // 2, channel - width // 2)
+-    partner = tl.where(rotating, partner, channel)
+-    valid = offsets < NUMEL
+-    own = tl.load(X + base + channel * X_STRIDES[-1], valid, other=0).to(tl.float32)
+-    other = tl.load(X + base + partner * X_STRIDES[-1], valid & rotating, other=0).to(tl.float32)
+-    table_row = tl.full((BLOCK,), 0, tl.int32) if BROADCAST else token
+-    table_column = axis_start // 2 + local % (width // 2)
+-    cosine = tl.load(COS + table_row.to(tl.int64) * COS_STRIDES[0] + table_column * COS_STRIDES[1],
+-                     valid & rotating, other=1).to(tl.float32)
+-    sine = tl.load(SIN + table_row.to(tl.int64) * SIN_STRIDES[0] + table_column * SIN_STRIDES[1],
+-                   valid & rotating, other=0).to(tl.float32)
+-    signed_other = tl.where(first_half, -other, other)
+-    if LOW_PRECISION:
+-        cosine_term, sine_term = own * cosine, signed_other * sine
+-        if X.dtype.element_ty != tl.float32:
+-            cosine_term = cosine_term.to(X.dtype.element_ty, fp_downcast_rounding="rtne").to(tl.float32)
+-            sine_term = sine_term.to(X.dtype.element_ty, fp_downcast_rounding="rtne").to(tl.float32)
+-        value = cosine_term + sine_term
+-        if X.dtype.element_ty != tl.float32:
+-            value = value.to(X.dtype.element_ty, fp_downcast_rounding="rtne").to(tl.float32)
+-    elif FUSED:
+-        value = tl.fma(own, cosine, signed_other * sine)
+-    else:
+-        value = own * cosine + signed_other * sine
+-    tl.store(OUTPUT + offsets, tl.where(rotating, value, own), valid)
+-
+-
+-def video_rotary(
+-    grids: Sequence[tuple[int, int, int]], start: int, head_dim: int, device: torch.device,
+-    *, mode: str, pinned: bool = False,
+-) -> RotaryPhases:
+-    """Build all T/H/W tables in one launch, in frame/row/column raster order."""
+-    if device.type != "cuda":
+-        raise ValueError("RoPE requires a CUDA device")
+-    if head_dim <= 0 or head_dim % 16:
+-        raise ValueError("Video RoPE requires a positive head dimension divisible by 16")
+-    grids = tuple(tuple(grid) for grid in grids)
+-    tokens = sum(frames * height * width for frames, height, width in grids)
+-    widths = (head_dim // 4, 3 * head_dim // 8, 3 * head_dim // 8)
+-    cosine = torch.empty((tokens, head_dim // 2), device=device, dtype=torch.float32)
+-    sine = torch.empty_like(cosine)
+-    if tokens:
+-        with torch.cuda.device(device):
+-            build_phases[(triton.cdiv(cosine.numel(), 256),)](
+-                cosine, sine, start, tokens, widths, grids, mode, pinned, 1.0, math.log(256), 256,
+-                num_warps=4, enable_fp_fusion=False,
+-            )
+-    return RotaryPhases(cosine, sine, widths)
+-
+-
+-def temporal_rotary(
+-    start: int, length: int, dim: int, device: torch.device, *, mode: str,
+-    interpolation: float = 1.0, dtype: torch.dtype = torch.float32,
+-) -> RotaryPhases:
+-    """Build an audio interval or a one-row full-head segment table."""
+-    if device.type != "cuda":
+-        raise ValueError("RoPE requires a CUDA device")
+-    if dim <= 0 or dim % 2:
+-        raise ValueError("Temporal RoPE requires a positive even width")
+-    cosine = torch.empty((length, dim // 2), device=device, dtype=dtype)
+-    sine = torch.empty_like(cosine)
+-    if length:
+-        with torch.cuda.device(device):
+-            build_phases[(triton.cdiv(cosine.numel(), 256),)](
+-                cosine, sine, start, length, (dim,), (), mode, False, 1.0 / interpolation, math.log(256), 256,
+-                num_warps=4, enable_fp_fusion=False,
+-            )
+-    return RotaryPhases(cosine, sine, (dim,))
+-
+-
+-def apply_rotary(
+-    x: Tensor, phases: RotaryPhases, *, fused: bool = False, low_precision: bool = False,
+-    output_dtype: torch.dtype | None = None,
+-) -> Tensor:
+-    """Rotate [T,H,D] or [B,H,T,D], retaining arbitrary input strides and tail channels.
+-
+-    Segment rotations set low_precision=True: both products and their sum round
+-    to the input dtype. Fused spatial rotations use FP32 fma instead.
+-    """
+-    if not x.is_cuda or x.ndim not in (3, 4):
+-        raise ValueError("RoPE requires a CUDA tensor shaped [T,H,D] or [B,H,T,D]")
+-    tokens = x.shape[0] if x.ndim == 3 else x.shape[2]
+-    cosine, sine, widths = phases
+-    if (cosine.ndim != 2 or cosine.shape != sine.shape or cosine.shape[0] not in (1, tokens)
+-            or cosine.shape[1] != sum(widths) // 2 or sum(widths) > x.shape[-1]):
+-        raise ValueError("RoPE table shape does not match the token and head dimensions")
+-    if cosine.device != x.device or sine.device != x.device:
+-        raise ValueError("RoPE tables and input must share a device")
+-    output = torch.empty(x.shape, device=x.device, dtype=output_dtype or x.dtype)
+-    if x.numel():
+-        with torch.cuda.device(x.device):
+-            rotate[(triton.cdiv(x.numel(), 256),)](
+-                x, cosine, sine, output, x.numel(), tokens, x.shape[1], x.shape[-1],
+-                x.stride(), cosine.stride(), sine.stride(), widths, x.ndim == 3, cosine.shape[0] == 1,
+-                fused, low_precision, 256, num_warps=4, enable_fp_fusion=False,
+-            )
+-    return output
++"""RoPE tables and split-half rotations for video, audio and segment IDs on Metal MPS / CPU."""
++
++from vidu_s3_metal.metal_ops import (
++    RotaryPhases,
++    apply_rotary,
++    temporal_rotary,
++    video_rotary,
++)
++
++__all__ = [
++    "RotaryPhases",
++    "apply_rotary",
++    "temporal_rotary",
++    "video_rotary",
++]
+diff --git a/engine/video_vae/wan22.py b/engine/video_vae/wan22.py
+index 76b6b0a..90738b1 100644
+--- a/engine/video_vae/wan22.py
++++ b/engine/video_vae/wan22.py
+@@ -66,6 +66,8 @@ class Wan22VideoVAE:
+         self.vae = None
+         if torch.cuda.is_available():
+             torch.cuda.empty_cache()
++        elif torch.backends.mps.is_available():
++            torch.mps.empty_cache()
+ 
+     @classmethod
+     def from_config(cls, config: dict) -> Wan22VideoVAE:
+diff --git a/engine/video_vae/wan2_2.py b/engine/video_vae/wan2_2.py
+index 73e4a1f..151b322 100644
+--- a/engine/video_vae/wan2_2.py
++++ b/engine/video_vae/wan2_2.py
+@@ -5,7 +5,7 @@
+ import logging
+ 
+ import torch
+-import torch.cuda.amp as amp
++from vidu_s3_metal.metal_ops import autocast_ctx as _vidu_autocast_ctx
+ import torch.nn as nn
+ import torch.nn.functional as F
+ from einops import rearrange
+@@ -996,7 +996,7 @@ class Wan2_2_VAE:
+         try:
+             if not isinstance(videos, list):
+                 raise TypeError("videos should be a list")
+-            with amp.autocast(dtype=self.dtype):
++            with _vidu_autocast_ctx(self.device, self.dtype):
+                 return [
+                     self.model.encode(u.unsqueeze(0),
+                                       self.scale).float().squeeze(0)
+@@ -1010,7 +1010,7 @@ class Wan2_2_VAE:
+         try:
+             if not isinstance(zs, list):
+                 raise TypeError("zs should be a list")
+-            with amp.autocast(dtype=self.dtype):
++            with _vidu_autocast_ctx(self.device, self.dtype):
+                 return [
+                     self.model.decode(u.unsqueeze(0),
+                                       self.scale).float().clamp_(-1,
+diff --git a/engine/video_vae/wvae/wan2_2.py b/engine/video_vae/wvae/wan2_2.py
+index b08b630..753d77a 100644
+--- a/engine/video_vae/wvae/wan2_2.py
++++ b/engine/video_vae/wvae/wan2_2.py
+@@ -1333,16 +1333,15 @@ class Wan2_2_VAE(BaseVaeModule):
+         return best_h, best_w
+ 
+     def device_synchronize(self):
+-        torch.cuda.synchronize()
++        from vidu_s3_metal.metal_ops import device_synchronize
++        device_synchronize(self.current_device())
+ 
+     def current_device(self):
+         return next(self.model.parameters()).device
+ 
+     def _autocast_ctx(self):
+-        dev = self.current_device()
+-        if dev.type == "cuda":
+-            return torch.cuda.amp.autocast(dtype=self.dtype)
+-        return nullcontext()
++        from vidu_s3_metal.metal_ops import autocast_ctx
++        return autocast_ctx(self.current_device(), self.dtype)
+ 
+     @staticmethod
+     def _to_t3hw_diff_tensor(x: torch.Tensor) -> torch.Tensor:
+diff --git a/engine/video_vae/wvae/wvae_processor.py b/engine/video_vae/wvae/wvae_processor.py
+index 7d8d4d6..a3481c3 100644
+--- a/engine/video_vae/wvae/wvae_processor.py
++++ b/engine/video_vae/wvae/wvae_processor.py
+@@ -93,29 +93,36 @@ class WVAEProcessor:
+             single_frame_conv2d=self.single_frame_conv2d,
+         ).to(dev)
+ 
+-    def initialize(self, dtype=None) -> None:
++    def initialize(self, dtype=None, device: str | torch.device | None = None) -> None:
+         if dtype is not None:
+             self.dtype = resolve_wvae_torch_dtype(dtype)
+-        if not dist.is_initialized():
+-            local_rank = int(os.environ.get("LOCAL_RANK", 0))
+-            torch.cuda.set_device(local_rank)
+-            dist.init_process_group(backend="nccl", device_id=torch.device(local_rank))
+-        self.device = f"cuda:{int(os.environ.get('LOCAL_RANK', dist.get_rank()))}"
++        if device is not None:
++            self.device = str(device)
++        elif not self.parallel and not torch.cuda.is_available():
++            self.device = "mps" if torch.backends.mps.is_available() else "cpu"
++        else:
++            if not dist.is_initialized():
++                local_rank = int(os.environ.get("LOCAL_RANK", 0))
++                torch.cuda.set_device(local_rank)
++                dist.init_process_group(backend="nccl", device_id=torch.device(local_rank))
++            self.device = f"cuda:{int(os.environ.get('LOCAL_RANK', dist.get_rank()))}"
+         self.model = self._build_model(self.dtype, torch.device(self.device), self.parallel)
+ 
+     def sleep(self) -> None:
++        from vidu_s3_metal.metal_ops import device_empty_cache, device_synchronize
+         start = time.time()
+         self.model.to(torch.device("cpu"))
+-        torch.cuda.empty_cache()
+-        torch.cuda.synchronize()
++        device_empty_cache(self.device)
++        device_synchronize(self.device)
+         print(f"WVAE sleep: {time.time() - start:.2f}s")
+ 
+     def resume(self) -> None:
++        from vidu_s3_metal.metal_ops import device_empty_cache, device_synchronize
+         start = time.time()
+-        torch.cuda.empty_cache()
++        device_empty_cache(self.device)
+         self.model.to(self.device)
+-        torch.cuda.empty_cache()
+-        torch.cuda.synchronize()
++        device_empty_cache(self.device)
++        device_synchronize(self.device)
+         print(f"WVAE resume: {time.time() - start:.2f}s")
+ 
+     def encode_only(self, data):
+@@ -162,10 +169,12 @@ class WVAEProcessor:
+         px = px.mul(255).add_(0.5).clamp_(0, 255).to(torch.uint8)
+         px = px.permute(0, 2, 3, 1).contiguous()
+         n = px.numel()
++        use_cuda = px.device.type == "cuda"
+         if self._host_px is None or self._host_px.numel() < n:
+-            self._host_px = torch.empty(n, dtype=torch.uint8, device="cpu", pin_memory=True)
+-        self._host_px[:n].copy_(px.view(-1), non_blocking=True)
+-        torch.cuda.current_stream().synchronize()
++            self._host_px = torch.empty(n, dtype=torch.uint8, device="cpu", pin_memory=use_cuda)
++        self._host_px[:n].copy_(px.view(-1), non_blocking=use_cuda)
++        if use_cuda:
++            torch.cuda.current_stream().synchronize()
+         view = np.frombuffer(self._host_px.numpy(), dtype=np.uint8)[:n]
+         if out is not None:
+             out[:] = view
+@@ -173,15 +182,17 @@ class WVAEProcessor:
+         return torch.from_numpy(view.reshape(tuple(px.shape))).clone().numpy()
+ 
+     def streaming_decode_finish(self) -> None:
++        from vidu_s3_metal.metal_ops import device_synchronize
+         self.model.streaming_decode_finish()
+         if self._host_px is not None:
+-            torch.cuda.current_stream().synchronize()
++            device_synchronize(self.device)
+             self._host_px = None
+ 
+     def release(self) -> None:
+-        torch.cuda.synchronize()
++        from vidu_s3_metal.metal_ops import device_empty_cache, device_synchronize
++        device_synchronize(self.device)
+         del self.model
+         self.model = None
+         gc.collect()
+-        torch.cuda.empty_cache()
+-        torch.cuda.synchronize()
++        device_empty_cache(self.device)
++        device_synchronize(self.device)
+diff --git a/engine/wav2vec/encoder.py b/engine/wav2vec/encoder.py
+index 9248ce7..bb7f2fa 100644
+--- a/engine/wav2vec/encoder.py
++++ b/engine/wav2vec/encoder.py
+@@ -155,3 +155,5 @@ class Wav2Vec2Encoder:
+         self.feature_extractor = None
+         if torch.cuda.is_available():
+             torch.cuda.empty_cache()
++        elif torch.backends.mps.is_available():
++            torch.mps.empty_cache()

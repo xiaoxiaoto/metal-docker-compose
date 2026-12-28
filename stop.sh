@@ -6,9 +6,9 @@ raw_targets=()
 for arg in "$@"; do
   case "$arg" in
     -h|--help)
-      echo "用法：./stop.sh [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all]...（默认 gateway；dynamic 反向停止全部 7 个动态模型；lifecycle 拒绝中断在途请求）"
+      echo "用法：./stop.sh [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|all]...（默认 gateway；dynamic 反向停止全部 11 个动态模型；lifecycle 拒绝中断在途请求）"
       exit 0 ;;
-    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|all)
+    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|all)
       raw_targets+=("$arg") ;;
     *)
       echo "未知服务：${arg}；运行 ./stop.sh --help 查看目标。" >&2
@@ -45,6 +45,9 @@ stop_service() {
     qwenimage) ./composes/qwen-image-2.1-turbo/stop.sh ;;
     seedvr2) ./composes/seedvr2/stop.sh ;;
     wevisone) ./composes/wevisone-vl-4b/stop.sh ;;
+    minicpm5) ./composes/minicpm5-15b-a2.5b/stop.sh ;;
+    viduavatar) ./composes/vidu-s3-avatar-mini/stop.sh ;;
+    viduediting) ./composes/vidu-s3-editing-mini/stop.sh ;;
   esac
 }
 
@@ -61,11 +64,11 @@ for target in "${raw_targets[@]}"; do
   case "$target" in
     all)
       # Close the entry point first, then unload models in reverse startup order.
-      for service in gateway lifecycle wevisone seedvr2 qwenimage paddleocr moss yue2 higgs h2o; do
+      for service in gateway lifecycle viduediting viduavatar minicpm5 wevisone seedvr2 qwenimage paddleocr moss yue2 higgs h2o; do
         add_service "$service"
       done ;;
     dynamic)
-      for service in wevisone seedvr2 qwenimage paddleocr moss yue2 higgs; do
+      for service in viduediting viduavatar minicpm5 wevisone seedvr2 qwenimage paddleocr moss yue2 higgs h2o; do
         add_service "$service"
       done ;;
     *) add_service "$target" ;;

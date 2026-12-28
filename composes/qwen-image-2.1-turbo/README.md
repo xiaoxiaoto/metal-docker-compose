@@ -9,7 +9,7 @@ Apple Silicon 上运行上游原生 **QwenImage21Pipeline**，复用共享隔离
 
 根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh qwenimage` 或 `./start.sh dynamic` 在冷态调用本目录 `start.sh --prepare-only` 准备私有环境和 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存、量化资产和日志保留；精度/量化参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
-冷模型不在聚合列表，单模型身份查询返回503且不唤醒；先查看根目录 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实文生图curl，完成后复查身份。冷请求另留最多600秒加载预算；不要旁路8099推理。动态启动额外要求至少36GiB保守空闲内存，不能为了常驻H2O而提高MPS水位或放宽门槛。
+冷模型不在聚合列表，单模型身份查询返回503且不唤醒；先查看根目录 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实文生图curl，完成后复查身份。冷请求另留最多600秒加载预算；不要旁路9007推理。动态启动额外要求至少36GiB保守空闲内存，不能为了常驻H2O而提高MPS水位或放宽门槛。
 
 ## 环境与资源
 
@@ -42,7 +42,7 @@ ModelScope 文件清单的权重总计 **32,440,133,648 字节（30.21 GiB）**�
 
 先确认大权重下载、磁盘与内存预算，不为单模型验证启动 `all`。未提供 `VLLM_BACKEND_PYTHON` 时，本目录启动脚本也调用共享准备器，安全停用全部依赖模型、删除历史环境后重建；只恢复所选目标。`stop.sh` 仍只停止本模型，不操作网关。
 
-服务绑定 `127.0.0.1:8099`，label 为 `com.local.qwen-image-2.1-turbo-metal`。plist 在 `~/Library/Application Support/qwen-image-2.1-turbo/` 原子写入，不是登录自启项。保持 spawn、离线加载、600 秒启动等待、不自动重启失败进程；已注册任务/被占用端口明确报错，不杀其他进程，失败只卸载本次启动任务。
+服务绑定 `127.0.0.1:9007`，label 为 `com.local.qwen-image-2.1-turbo-metal`。plist 在 `~/Library/Application Support/qwen-image-2.1-turbo/` 原子写入，不是登录自启项。保持 spawn、离线加载、600 秒启动等待、不自动重启失败进程；已注册任务/被占用端口明确报错，不杀其他进程，失败只卸载本次启动任务。
 
 日志：`~/Library/Logs/qwen-image-2.1-turbo-metal.log`、`~/Library/Logs/qwen-image-2.1-turbo-metal.error.log`。统一入口只绑定本机，无鉴权，不暴露公网。
 

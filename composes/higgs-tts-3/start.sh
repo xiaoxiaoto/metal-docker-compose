@@ -25,8 +25,8 @@ if launchctl print "$SERVICE" >/dev/null 2>&1; then
   echo "Higgs 任务已注册；先运行 ./stop.sh，再 ./start.sh，以免继续使用旧后端。" >&2
   exit 1
 fi
-if lsof -nP -iTCP:8095 -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "8095 端口已占用；不终止其他进程。" >&2
+if lsof -nP -iTCP:9003 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "9003 端口已占用；不终止其他进程。" >&2
   exit 1
 fi
 python3 -c 'import platform,sys; sys.exit(0 if sys.version_info >= (3,9) and int(platform.mac_ver()[0].split(".")[0]) >= 15 else "需要 Python >= 3.9、macOS >= 15")'
@@ -93,7 +93,7 @@ config = {
     'ProgramArguments': [cli, 'serve', str(directory), '--omni',
                          '--served-model-name', name,
                          '--deploy-config', str(project / 'metal-deploy.yaml'),
-                         '--host', '127.0.0.1', '--port', '8095'],
+                         '--host', '127.0.0.1', '--port', '9003'],
     'WorkingDirectory': str(project), 'RunAtLoad': True, 'KeepAlive': False,
     'ExitTimeOut': 30, 'AbandonProcessGroup': False,
     'EnvironmentVariables': {
@@ -129,7 +129,7 @@ started=true
 
 echo "等待统一后端的 vLLM-Omni + Omni Metal 原生双阶段加载……"
 deadline=$((SECONDS + 600))
-until curl --max-time 2 -fsS http://127.0.0.1:8095/health >/dev/null 2>&1; do
+until curl --max-time 2 -fsS http://127.0.0.1:9003/health >/dev/null 2>&1; do
   if ! state="$(launchctl print "$SERVICE" 2>/dev/null)"; then
     echo "模型任务已卸载，请检查日志。" >&2
     exit 1
@@ -146,5 +146,5 @@ until curl --max-time 2 -fsS http://127.0.0.1:8095/health >/dev/null 2>&1; do
   sleep 2
 done
 # Omni /health has no JSON body; verify the served model through /v1/models.
-curl --max-time 5 -fsS http://127.0.0.1:8095/v1/models | "$python" -c 'import json,sys; models=json.load(sys.stdin); assert any(m.get("id")==sys.argv[1] for m in models.get("data", [])), "8095 端口不是预期模型"' "$model_name"
-echo "模型 $model_name 已启动：127.0.0.1:8095；统一接口：http://127.0.0.1/v1/audio/speech（需启动根目录总代理）。"
+curl --max-time 5 -fsS http://127.0.0.1:9003/v1/models | "$python" -c 'import json,sys; models=json.load(sys.stdin); assert any(m.get("id")==sys.argv[1] for m in models.get("data", [])), "9003 端口不是预期模型"' "$model_name"
+echo "模型 $model_name 已启动：127.0.0.1:9003；统一接口：http://127.0.0.1/v1/audio/speech（需启动根目录总代理）。"

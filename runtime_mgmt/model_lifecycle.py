@@ -315,6 +315,8 @@ class _Service:
         self.generation = 0
         self.failed_generation = None
         self.pinned = False
+        self.cold_start_count = 0
+        self.last_cold_start = None
 
 
 class Manager:
@@ -372,6 +374,10 @@ class Manager:
                     "startup_timeout": config["startup_timeout"],
                     "request_timeout": config["request_timeout"],
                     "last_error": service.last_error,
+                    "cold_start": {
+                        "count": service.cold_start_count,
+                        "last": service.last_cold_start,
+                    },
                 }
         return {
             "object": "model_lifecycle",
@@ -484,9 +490,11 @@ class Manager:
         with service.condition:
             if service.owned:
                 raise LifecycleError(503, "owned service is unhealthy; refusing a second start")
+        t_start = time.monotonic()
         locked = self._loading.acquire(timeout=max(0.0, deadline - time.monotonic()))
         if not locked:
             raise LifecycleError(504, "global cold-start queue deadline exceeded")
+        t_locked = time.monotonic()
         started = False
         try:
             # An external owner may have started the model while we were queued.
@@ -500,16 +508,37 @@ class Manager:
                 raise LifecycleError(504, "cold-start deadline exceeded before dispatch")
             # Request cancellation must not kill a launcher between bootstrap and
             # its acknowledgement. Finish its independently bounded transaction.
+            t_dispatch = time.monotonic()
             self._command(service, "start_command", time.monotonic() + START_COMMAND_TIMEOUT)
+            t_bootstrapped = time.monotonic()
             with service.condition:
                 service.owned = True
             started = True
             LOG.info("service=%s start command succeeded; ownership acquired", service.name)
             while time.monotonic() < deadline and not self._closing.is_set():
                 if self._ready(service, deadline):
+                    t_ready = time.monotonic()
+                    telemetry = {
+                        "queue_wait_ms": round((t_locked - t_start) * 1000.0, 1),
+                        "bootstrap_ms": round((t_bootstrapped - t_dispatch) * 1000.0, 1),
+                        "ready_wait_ms": round((t_ready - t_bootstrapped) * 1000.0, 1),
+                        "total_ms": round((t_ready - t_start) * 1000.0, 1),
+                        "completed_at_epoch": round(time.time(), 3),
+                    }
                     with service.condition:
                         service.state = "ready"
                         service.last_error = None
+                        service.cold_start_count += 1
+                        service.last_cold_start = telemetry
+                    LOG.info(
+                        "service=%s ready total_ms=%.1f queue_wait_ms=%.1f "
+                        "bootstrap_ms=%.1f ready_wait_ms=%.1f",
+                        service.name,
+                        telemetry["total_ms"],
+                        telemetry["queue_wait_ms"],
+                        telemetry["bootstrap_ms"],
+                        telemetry["ready_wait_ms"],
+                    )
                     return
                 time.sleep(min(0.2, max(0, deadline - time.monotonic())))
             raise LifecycleError(504, "service readiness deadline exceeded")
@@ -1043,7 +1072,7 @@ class _Handler(BaseHTTPRequestHandler):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
-    parser.add_argument("--port", type=int, default=18100)
+    parser.add_argument("--port", type=int, default=9000)
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
