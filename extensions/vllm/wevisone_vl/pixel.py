@@ -1,6 +1,9 @@
 """Capture the released decoder's inputs from the existing MLX backbone."""
 
 import base64
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
 import re
 
@@ -98,6 +101,30 @@ class _Capture(nn.Module):
         return self.inner(x)
 
 
+_PNG_POOL = ThreadPoolExecutor(max_workers=4)
+_CNN_CACHE: OrderedDict[tuple[str, int], np.ndarray] = OrderedDict()
+
+
+def _hash_mx_vision(hidden_states, grid_thw):
+    arr = hidden_states.view(mx.uint16) if hidden_states.dtype == mx.bfloat16 else hidden_states
+    digest = hashlib.sha256(np.asarray(arr).tobytes()).hexdigest()
+    return (int(grid_thw[0, 1]), int(grid_thw[0, 2]), digest)
+
+
+def _cached_cnn_rgb(image_bytes, image, cnn_size):
+    key = (hashlib.sha256(image_bytes).hexdigest(), int(cnn_size))
+    cached = _CNN_CACHE.get(key)
+    if cached is not None:
+        _CNN_CACHE.move_to_end(key)
+        return cached
+    rgb = np.asarray(image.resize((cnn_size, cnn_size), Image.Resampling.BICUBIC), dtype=np.float32) / 255.0
+    _CNN_CACHE[key] = rgb
+    _CNN_CACHE.move_to_end(key)
+    while len(_CNN_CACHE) > 2:
+        _CNN_CACHE.popitem(last=False)
+    return rgb
+
+
 def capture_features(model, processor, image, prompt, response, obj_id):
     """Return MLX arrays for pre-norm OBJ rows and four raw vision maps.
 
@@ -126,10 +153,28 @@ def capture_features(model, processor, image, prompt, response, obj_id):
     h, w = map(int, grid[0, 1:])
     if h % 2 or w % 2:
         raise RuntimeError("image grid is not merge-aligned")
-    ids = mx.array(ids_np)
+    # Causal LLM attention guarantees tokens after the last <OBJ> cannot affect rows at `positions`.
+    last_pos = max(positions)
+    ids = mx.array(ids_np[:, : last_pos + 1])
     pixels = mx.array(inputs["pixel_values"])
     grid_mx = mx.array(grid)
     tower = model.vision_tower
+    vit_cache = getattr(tower, "_wevisone_vit_cache", None)
+    if vit_cache is not None:
+        # Cached VisionModel wrapper records the 4 pre-merger maps on hit/miss without re-running ViT.
+        tower._wevisone_last_maps = None
+        hidden = model.hidden_state_at_layer(ids, layer=36, pixel_values=pixels,
+                                             image_grid_thw=grid_mx, mask=None)
+        captured = getattr(tower, "_wevisone_last_maps", None)
+        if captured is None or any(x is None or x.shape != (h * w, 1024) for x in captured):
+            raise RuntimeError("unexpected pre-merger feature shape")
+        rows = hidden[0, mx.array(positions), :]
+        maps = [x.reshape(h // 2, w // 2, 2, 2, 1024)
+                .transpose(0, 2, 1, 3, 4).reshape(h, w, 1024)
+                .transpose(2, 0, 1)[None] for x in captured]
+        mx.eval(rows, *maps)
+        mx.synchronize()
+        return rows, maps, (h, w)
     original_list = tower.deepstack_merger_list
     original_final = tower.merger
     captured = [None] * 4
@@ -155,7 +200,7 @@ def capture_features(model, processor, image, prompt, response, obj_id):
 
 def _png(image):
     output = io.BytesIO()
-    image.save(output, format="PNG")
+    image.save(output, format="PNG", compress_level=1)
     return base64.b64encode(output.getvalue()).decode("ascii")
 
 
@@ -193,24 +238,28 @@ def decode(decoder, model, processor, obj_id, cnn_size, payload):
         with torch.inference_mode():
             visual = [mlx_to_torch(x, device="mps").float() for x in maps]
             text = mlx_to_torch(rows, device="mps").float()
-            rgb = np.asarray(image.resize((cnn_size, cnn_size), Image.Resampling.BICUBIC), dtype=np.float32) / 255.0
+            rgb = _cached_cnn_rgb(data, image, cnn_size)
             cnn = torch.from_numpy(rgb).permute(2, 0, 1).contiguous().unsqueeze(0).to("mps")
-            masks = []
-            for index, box in enumerate(boxes):
-                result = decoder(image=cnn, visual_features_2d=visual, t_seg=text[index:index + 1],
-                                 boxes01=torch.tensor([box], dtype=torch.float32, device="mps"), grid_hw=grid)
-                logits = result["mask_logits"]
-                if logits.ndim == 4 and logits.shape[1] == 1:
-                    logits = logits[:, 0]
-                if logits.ndim == 2:
-                    logits = logits[None]
-                if logits.ndim != 3 or logits.shape[0] != 1:
-                    raise RuntimeError("unexpected decoder mask shape")
-                probability = F.interpolate(logits.float().sigmoid()[None], size=(image.height, image.width),
-                                            mode="bilinear", align_corners=False)[0, 0]
-                if not bool(torch.isfinite(probability).all().item()):
-                    raise RuntimeError("decoder produced non-finite probabilities")
-                masks.append(probability.cpu().numpy())
+            boxes_t = torch.tensor(boxes, dtype=torch.float32, device="mps")
+            result = decoder(image=cnn, visual_features_2d=visual, t_seg=text,
+                             boxes01=boxes_t, grid_hw=grid)
+            logits = result["mask_logits"]
+            if logits.ndim == 4 and logits.shape[1] == 1:
+                logits = logits[:, 0]
+            if logits.ndim == 2:
+                logits = logits[None]
+            if logits.ndim != 3 or logits.shape[0] != len(boxes):
+                raise RuntimeError("unexpected decoder mask shape")
+            probabilities = F.interpolate(
+                logits.float().sigmoid().unsqueeze(1),
+                size=(image.height, image.width),
+                mode="bilinear",
+                align_corners=False,
+            )[:, 0]
+            if not bool(torch.isfinite(probabilities).all().item()):
+                raise RuntimeError("decoder produced non-finite probabilities")
+            masks_np = probabilities.cpu().numpy()
+            masks = [masks_np[i] for i in range(len(boxes))]
         union = np.maximum.reduce(masks)
         alpha = Image.fromarray(np.uint8(np.clip(union, 0, 1) * 255))
         cutout = image.copy().convert("RGBA")
@@ -220,12 +269,13 @@ def decode(decoder, model, processor, obj_id, cnn_size, payload):
             overlay_alpha = Image.fromarray((union >= 0.5).astype(np.uint8) * 255)
         overlay = Image.blend(image, Image.composite(
             Image.new("RGB", image.size, (255, 0, 0)), image, overlay_alpha), 0.5)
-        artifacts = {"alpha.png": _png(alpha), "cutout.png": _png(cutout), "overlay.png": _png(overlay)}
+        to_encode = {"alpha.png": alpha, "cutout.png": cutout, "overlay.png": overlay}
         for i, mask in enumerate(masks):
-            artifacts[f"masks/mask_{i:03d}.png"] = _png(
-                Image.fromarray(np.uint8(np.clip(mask, 0, 1) * 255)))
+            to_encode[f"masks/mask_{i:03d}.png"] = Image.fromarray(np.uint8(np.clip(mask, 0, 1) * 255))
         if payload["task"] == "segmentation":
-            artifacts["segmentation.png"] = _png(overlay_alpha)
+            to_encode["segmentation.png"] = overlay_alpha
+        futures = {name: _PNG_POOL.submit(_png, img) for name, img in to_encode.items()}
+        artifacts = {name: fut.result() for name, fut in futures.items()}
         return {"image_size": list(image.size), "boxes_normalized_xyxy": boxes, "objects": len(boxes), "artifacts": artifacts}
     finally:
         try:

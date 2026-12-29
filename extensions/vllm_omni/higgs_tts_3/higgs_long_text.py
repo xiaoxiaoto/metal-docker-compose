@@ -16,6 +16,9 @@ Supports:
   5. Seamless acoustic stitching: conservative head/tail silence trimming,
      RMS loudness matching (+/-6 dB with 0.96 peak guard), 5ms raised-cosine
      edge fades, and low-level comfort noise pauses.
+  6. Signal-integrity gate on every non-streaming wav/pcm output (empty,
+     non-finite, silent, flat-top clipping -> retryable TTSGenerationError),
+     peak-safe scaling instead of hard clipping, and honest truncation flag.
 
 Short inputs (<= DEFAULT_MAX_CHARS) bypass normalization and chunking
 completely so existing calibration and bit-exact tests remain unchanged.
@@ -34,7 +37,24 @@ from typing import Any
 
 import numpy as np
 
+try:
+    from vllm_omni.entrypoints.openai.tts_adapters.base import TTSGenerationError
+except ImportError:  # pragma: no cover - only outside the Omni runtime
+
+    class TTSGenerationError(RuntimeError):
+        def __init__(self, message: str, *, retryable: bool = False) -> None:
+            super().__init__(message)
+            self.retryable = retryable
+
+
 logger = logging.getLogger(__name__)
+
+# Audio signal-integrity gate (applies to every non-streaming wav/pcm output)
+QC_SILENT_PEAK = 1e-3
+QC_CLIP_LEVEL = 0.999
+QC_MAX_CLIP_RATIO = 1e-3
+QC_MAX_CLIP_RUN = 8
+OUTPUT_PEAK_CEILING = 0.944  # -0.5 dBFS headroom; scale down instead of hard clipping
 
 DEFAULT_MAX_CHARS = 85
 CLONE_MAX_CHARS = 85
@@ -342,9 +362,46 @@ def _extract_float_from_wav(wav_bytes: bytes) -> tuple[np.ndarray, tuple[int, in
     return samples, params, duration
 
 
-def _wrap_float_as_wav(samples: np.ndarray, sr: int) -> bytes:
-    clipped = np.clip(samples, -1.0, 1.0)
-    pcm16 = (clipped * 32767.0).round().astype(np.int16).tobytes()
+def _max_run(mask: np.ndarray) -> int:
+    if not mask.any():
+        return 0
+    padded = np.concatenate(([0], mask.astype(np.int8), [0]))
+    edges = np.flatnonzero(np.diff(padded))
+    return int((edges[1::2] - edges[::2]).max())
+
+
+def assess_signal(samples: np.ndarray) -> list[str]:
+    """Return fatal signal-integrity defects of a mono float waveform (empty list = pass)."""
+    if samples.size == 0:
+        return ["empty"]
+    if not np.isfinite(samples).all():
+        return ["non_finite"]
+    mag = np.abs(samples)
+    if float(mag.max()) < QC_SILENT_PEAK:
+        return ["silent"]
+    # Digital clipping is a flat top: consecutive identical samples at full scale.
+    # A smooth crest that merely touches full scale is not clipping.
+    flat = np.concatenate(([False], samples[1:] == samples[:-1]))
+    at_ceiling = (mag >= QC_CLIP_LEVEL) & flat
+    ratio = float(at_ceiling.mean())
+    run = _max_run(at_ceiling)
+    if ratio > QC_MAX_CLIP_RATIO or run >= QC_MAX_CLIP_RUN:
+        return [f"clipped(ratio={ratio:.4f},run={run})"]
+    return []
+
+
+def _to_pcm16(samples: np.ndarray, ceiling: float = 1.0) -> bytes:
+    """Encode float audio as PCM16, scaling down over-range peaks instead of hard clipping."""
+    if not np.isfinite(samples).all():
+        raise TTSGenerationError("HiggsLongText audio contains non-finite samples", retryable=True)
+    peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+    if peak > ceiling:
+        samples = samples * (ceiling / peak)
+    return (np.clip(samples, -1.0, 1.0) * 32767.0).round().astype(np.int16).tobytes()
+
+
+def _wrap_float_as_wav(samples: np.ndarray, sr: int, ceiling: float = 1.0) -> bytes:
+    pcm16 = _to_pcm16(samples, ceiling)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
@@ -907,6 +964,26 @@ async def _prepare_aligned_ref(
     return request, aligned_samples, aligned_sr, aligned_dur
 
 
+def _gate_passthrough(audio: Any, request: Any, request_id: str) -> None:
+    """Read-only signal gate for unchunked wav/pcm output; never modifies the bytes."""
+    fmt = (getattr(request, "response_format", None) or "wav").lower()
+    if not isinstance(audio, (bytes, bytearray)):
+        return
+    if fmt == "wav":
+        try:
+            samples, _, _ = _extract_float_from_wav(bytes(audio))
+        except (wave.Error, EOFError, RuntimeError) as error:
+            raise TTSGenerationError(f"Higgs output is not decodable PCM16 WAV: {error}") from error
+    elif fmt == "pcm":
+        samples = np.frombuffer(bytes(audio)[: len(audio) // 2 * 2], dtype=np.int16).astype(np.float32) / 32768.0
+    else:
+        return
+    defects = assess_signal(samples)
+    if defects:
+        logger.error("[HiggsAudioGate] request_id=%s rejected: %s", request_id, defects)
+        raise TTSGenerationError(f"Higgs audio failed signal gate: {defects}", retryable=True)
+
+
 def _should_chunk(server: Any, request: Any) -> bool:
     adapter = server._get_tts_adapter() if hasattr(server, "_get_tts_adapter") else None
     if adapter is None or getattr(adapter, "name", None) != "higgs_audio_v3":
@@ -944,13 +1021,16 @@ async def generate_audio_bytes(
         )
 
     if not _should_chunk(server, request):
-        return await server._generate_audio_bytes(
+        audio, media = await server._generate_audio_bytes(
             request,
             request_id=request_id,
             usage_out=usage_out,
             collect=collect,
             request_arrival_ts=request_arrival_ts,
         )
+        if is_higgs:
+            _gate_passthrough(audio, request, request_id)
+        return audio, media
 
     target_fmt = (getattr(request, "response_format", None) or "wav").lower()
     has_ref = bool(getattr(request, "ref_audio", None))
@@ -967,13 +1047,15 @@ async def generate_audio_bytes(
         short_first_segment=(not has_ref and allow_auto_anchor),
     )
     if len(segments) <= 1:
-        return await server._generate_audio_bytes(
+        audio, media = await server._generate_audio_bytes(
             request,
             request_id=request_id,
             usage_out=usage_out,
             collect=collect,
             request_arrival_ts=request_arrival_ts,
         )
+        _gate_passthrough(audio, request, request_id)
+        return audio, media
 
     anchor_text = (getattr(request, "ref_text", None) or "").strip()
     static_ref_audio: Any = request.ref_audio
@@ -1006,6 +1088,7 @@ async def generate_audio_bytes(
     prev_clean_samples: np.ndarray | None = None
     prev_clean_text: str | None = None
     continuation_streak = 0
+    any_truncated = False
 
     for seg_idx, seg in enumerate(segments):
         seg_max_tokens = min(1792, max(384, int(len(seg.text) * 7.0) + 180))
@@ -1072,18 +1155,21 @@ async def generate_audio_bytes(
             samples, params, dur = _extract_float_from_wav(seg_wav)
             truncated = bool(seg_collect.get("audio_truncated"))
             bad_dur = dur < min_dur or dur > max_dur
+            signal_defects = assess_signal(samples)
 
             chosen_samples = samples
             chosen_sr = params[2]
             chosen_usage = seg_usage_box[0] if seg_usage_box else None
             chosen_format = seg_collect.get("audio_format")
+            chosen_truncated = truncated
+            chosen_defects = signal_defects
 
-            if not truncated and not bad_dur:
+            if not truncated and not bad_dur and not signal_defects:
                 clean_pass = True
                 break
             if attempt + 1 < MAX_SEG_ATTEMPTS:
                 logger.warning(
-                    "[HiggsLongText] %s seg %d/%d retry=%d dur=%.2fs (expect %.2f~%.2fs, truncated=%s)",
+                    "[HiggsLongText] %s seg %d/%d retry=%d dur=%.2fs (expect %.2f~%.2fs, truncated=%s, signal=%s)",
                     request_id,
                     seg_idx + 1,
                     len(segments),
@@ -1092,9 +1178,17 @@ async def generate_audio_bytes(
                     min_dur,
                     max_dur,
                     truncated,
+                    signal_defects or "ok",
                 )
 
         assert chosen_samples is not None and chosen_sr is not None
+        if chosen_defects:
+            raise TTSGenerationError(
+                f"HiggsLongText seg {seg_idx + 1}/{len(segments)} failed audio gate after "
+                f"{MAX_SEG_ATTEMPTS} attempts: {chosen_defects}",
+                retryable=True,
+            )
+        any_truncated = any_truncated or chosen_truncated
         if sample_rate is None:
             sample_rate = chosen_sr
         elif chosen_sr != sample_rate:
@@ -1147,6 +1241,12 @@ async def generate_audio_bytes(
 
     assert sample_rate is not None
     stitched = _stitch_segments(seg_audios, segments, sample_rate, seed=base_seed)
+    peak = float(np.max(np.abs(stitched))) if stitched.size else 0.0
+    if np.isfinite(peak) and peak > OUTPUT_PEAK_CEILING:
+        stitched = stitched * (OUTPUT_PEAK_CEILING / peak)
+    final_defects = assess_signal(stitched)
+    if final_defects:
+        raise TTSGenerationError(f"HiggsLongText stitched audio failed gate: {final_defects}", retryable=True)
 
     if usage_cls is not None:
         try:
@@ -1159,11 +1259,10 @@ async def generate_audio_bytes(
             )
         except Exception:
             pass
-    collect["audio_truncated"] = False
+    collect["audio_truncated"] = any_truncated
     if last_audio_format is not None:
         collect["audio_format"] = last_audio_format
 
     if target_fmt == "pcm":
-        pcm16 = (np.clip(stitched, -1.0, 1.0) * 32767.0).round().astype(np.int16).tobytes()
-        return pcm16, "audio/pcm"
+        return _to_pcm16(stitched), "audio/pcm"
     return _wrap_float_as_wav(stitched, sample_rate), last_media_type

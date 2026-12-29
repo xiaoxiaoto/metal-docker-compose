@@ -40,5 +40,5 @@ def overlay_png(image: Image.Image, marks: tuple[Mark, ...], size: list[int]) ->
                 )
             draw.text((coords[0], max(0, coords[1] - 14)), mark.label, fill=color)
     output = BytesIO()
-    canvas.save(output, format="PNG")
+    canvas.save(output, format="PNG", compress_level=1)
     return output.getvalue()

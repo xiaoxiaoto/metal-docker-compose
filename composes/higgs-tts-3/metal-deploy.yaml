@@ -16,7 +16,7 @@ connectors:
       codec_left_context_frames: 25
       codec_right_holdback_frames: 4
       initial_codec_chunk_frames: 1
-      connector_get_sleep_s: 0.01
+      connector_get_sleep_s: 0.001
       connector_get_max_wait_first_chunk: 5000
       connector_get_max_wait: 500
 

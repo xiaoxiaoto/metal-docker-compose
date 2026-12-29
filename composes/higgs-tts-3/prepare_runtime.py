@@ -244,20 +244,31 @@ def package_private(checkout):
     tok_v2.write_text(
         tok_text.replace(
             tok_marker,
+            "import hashlib as _higgs_hashlib\n"
             "import threading as _higgs_threading\n"
-            "_ENCODER_LOCK = _higgs_threading.Lock()\n\n"
+            "from collections import OrderedDict as _HiggsOrderedDict\n"
+            "_ENCODER_LOCK = _higgs_threading.Lock()\n"
+            "_REF_CODES_CACHE: _HiggsOrderedDict[tuple[int, int, str], torch.Tensor] = _HiggsOrderedDict()\n"
+            "_REF_CODES_CACHE_MAX = 32\n\n"
             "def _encode_ref_audio_codes(\n"
             "    wav: np.ndarray,\n"
             "    sr: int,\n"
             ") -> torch.Tensor:\n"
+            "    arr = np.ascontiguousarray(wav, dtype=np.float32)\n"
+            "    key = (int(sr), int(arr.shape[0]), _higgs_hashlib.sha256(arr.tobytes()).hexdigest())\n"
             "    with _ENCODER_LOCK:\n"
+            "        cached = _REF_CODES_CACHE.get(key)\n"
+            "        if cached is not None:\n"
+            "            _REF_CODES_CACHE.move_to_end(key)\n"
+            "            return cached.clone()\n"
             "        from vllm_omni_metal.execution.autorelease import autorelease_pool\n"
             "        with autorelease_pool():\n"
-            "            try:\n"
-            "                return _encode_ref_audio_codes_unlocked(wav, sr)\n"
-            "            finally:\n"
-            "                if torch.backends.mps.is_available():\n"
-            "                    torch.mps.empty_cache()\n\n"
+            "            codes = _encode_ref_audio_codes_unlocked(arr, sr)\n"
+            "        _REF_CODES_CACHE[key] = codes.detach().to('cpu').long().clone()\n"
+            "        _REF_CODES_CACHE.move_to_end(key)\n"
+            "        while len(_REF_CODES_CACHE) > _REF_CODES_CACHE_MAX:\n"
+            "            _REF_CODES_CACHE.popitem(last=False)\n"
+            "        return codes\n\n"
             "def _encode_ref_audio_codes_unlocked(\n"
             "    wav: np.ndarray,\n"
             "    sr: int,\n"
@@ -409,7 +420,7 @@ records = {str(entry): entry for entry in dist.files or ()}
 for filename, marker, count in (
     ('higgs_audio_v3/higgs_audio_v3_talker.py', '        finish_joint_load(self)\\n', 1),
     ('higgs_audio_v3/higgs_audio_v3_code2wav.py', '        finish_load(self)\\n', 2),
-    ('higgs_audio_v2/higgs_audio_v2_tokenizer.py', '                    torch.mps.empty_cache()\\n', 1),
+    ('higgs_audio_v2/higgs_audio_v2_tokenizer.py', "        _REF_CODES_CACHE[key] = codes.detach().to('cpu').long().clone()\\n", 1),
 ):
     name = 'vllm_omni/model_executor/models/' + filename
     entry = records[name]

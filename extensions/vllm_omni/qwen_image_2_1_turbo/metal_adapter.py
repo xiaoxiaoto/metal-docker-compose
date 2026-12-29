@@ -14,8 +14,13 @@ from vllm_omni_metal.diffusion import ops as diffusion_ops
 from .joint_adapter import ProjectionGroup
 
 
+_GPU_OVERRIDE: bool | None = None
+
+
 def _enabled():
-    return "gpu_ops" in os.environ.get("METAL_MODEL_OPTIMIZERS", "").split(",")
+    if _GPU_OVERRIDE is not None:
+        return _GPU_OVERRIDE
+    return True
 
 
 def silu_mul(gate, up, *, _validated=False):
@@ -34,6 +39,18 @@ def mps_rotary(x, freqs):
     if not _enabled() or not supports_interleaved_rotary(x, freqs):
         return None
     return diffusion_ops.rotary(x, freqs)
+
+
+def mps_qk_rotary(query, key, query_weight, key_weight, freqs, query_eps=1e-6, key_eps=1e-6):
+    from vllm_omni_metal.ops.aot_kernels import supports_qk_norm_rotary
+
+    if not _enabled() or not supports_qk_norm_rotary(
+        query, key, query_weight, key_weight, freqs, query_eps, key_eps
+    ):
+        return None
+    return diffusion_ops.qk_norm_rotary(
+        query, key, query_weight, key_weight, freqs, query_eps, key_eps
+    )
 
 
 class MetalRMSNorm(RMSNorm):
@@ -141,6 +158,7 @@ class QwenMetalAdapter:
         return self.snapshot()
 
     def set_mode(self, gpu_enabled, chunks):
+        global _GPU_OVERRIDE
         self.idle()
         if type(gpu_enabled) is not bool or type(chunks) is not int or chunks < 0:
             raise ValueError("invalid operator benchmark mode")
@@ -148,6 +166,7 @@ class QwenMetalAdapter:
             raise ValueError("ANE calibration requires its optimized GPU baseline")
         if chunks and (self.group is None or not self.group._benchmark or self.group.disabled):
             raise RuntimeError("ANE candidate requires successful offline preparation")
+        _GPU_OVERRIDE = gpu_enabled
         names = set(filter(None, os.environ.get("METAL_MODEL_OPTIMIZERS", "").split(",")))
         if gpu_enabled:
             names.add("gpu_ops")

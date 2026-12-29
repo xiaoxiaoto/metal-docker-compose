@@ -74,14 +74,15 @@ config = {
         '--trust-remote-code', '--host', '127.0.0.1', '--port', '9006',
         '--dtype', 'bfloat16', '--max-model-len', '8192', '--max-num-seqs', '1',
         '--max-num-batched-tokens', '8192', '--gpu-memory-utilization', '0.15',
-        '--enforce-eager', '--no-async-scheduling', '--no-enable-prefix-caching',
-        '--mm-processor-cache-gb', '0', '--limit-mm-per-prompt', '{"image":1,"video":0,"audio":0}'],
+        '--no-async-scheduling',
+        '--mm-processor-cache-gb', '0.5', '--limit-mm-per-prompt', '{"image":1,"video":0,"audio":0}'],
     'WorkingDirectory': str(target.parent), 'RunAtLoad': True, 'KeepAlive': False,
     'ExitTimeOut': 30, 'AbandonProcessGroup': False,
     'EnvironmentVariables': {
         'PATH': f'{Path(cli).parent}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
         'PYTHONUNBUFFERED': '1', 'OMP_NUM_THREADS': '2',
         'VLLM_WORKER_MULTIPROC_METHOD': 'spawn', 'VLLM_PLUGINS': 'metal',
+        'VLLM_METAL_COMPILED_MLP': '1',
         'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
         **runpy.run_path(str(Path.cwd().parents[1] / 'common_env' / 'prepare_optimizations.py'))[
             'optimization_environment'](),

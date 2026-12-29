@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import types
 from dataclasses import dataclass
@@ -174,9 +175,33 @@ class MLP(nn.Module):
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=bias)
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=bias)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=bias)
+        object.__setattr__(self, "_compiled_fn", None)
+
+    def _forward(self, x: mx.array) -> mx.array:
+        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
+        tokens = x.shape[0] if x.ndim == 2 else (x.shape[0] * x.shape[1] if x.ndim == 3 else 0)
+        if _COMPILED_MLP_ENABLED and not self.training and 0 < tokens <= 16:
+            fn = self._compiled_fn
+            if fn is None:
+                fn = mx.compile(self._forward)
+                object.__setattr__(self, "_compiled_fn", fn)
+            return fn(x)
+        return self._forward(x)
+
+
+@mx.compile
+def _gated_attn_out(out: mx.array, gate: mx.array) -> mx.array:
+    return out.transpose(0, 2, 1, 3) * mx.sigmoid(gate)
+
+
+_COMPILED_MLP_ENABLED = os.environ.get("VLLM_METAL_COMPILED_MLP", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 
 class Router(nn.Module):
@@ -188,7 +213,8 @@ class Router(nn.Module):
 
     def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
         args = self.args
-        logits = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
+        w = self.weight if self.weight.dtype == mx.float32 else self.weight.astype(mx.float32)
+        logits = x.astype(mx.float32) @ w.T
         scores = mx.sigmoid(logits)
         ranking = scores + self.e_score_correction_bias
         if args.topk_group < args.n_group:
@@ -234,7 +260,7 @@ class MoE(nn.Module):
         )
         self.routed_scaling_factor = args.routed_scaling_factor
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def _forward(self, x: mx.array) -> mx.array:
         indices, scores = self.gate(x)
         experts = self.switch_mlp(x, indices)
         routed = (experts * scores[..., None]).sum(-2) * self.routed_scaling_factor
@@ -242,6 +268,10 @@ class MoE(nn.Module):
         if self.shared_experts is not None:
             routed = routed + self.shared_experts(x)
         return routed
+
+    def __call__(self, x: mx.array) -> mx.array:
+        # Avoid wrapping SwitchGLU/argpartition and nested shared_experts MLP compile in an outer mx.compile.
+        return self._forward(x)
 
 
 class Attention(nn.Module):
@@ -277,9 +307,10 @@ class Attention(nn.Module):
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
         out = scaled_dot_product_attention(q, k, v, cache=cache, scale=self.scale, mask=mask)
-        out = out.transpose(0, 2, 1, 3)
         if gate is not None:
-            out = out * mx.sigmoid(gate)
+            out = _gated_attn_out(out, gate)
+        else:
+            out = out.transpose(0, 2, 1, 3)
         return self.o_proj(out.reshape(batch, length, -1))
 
 
@@ -372,9 +403,9 @@ class Model(nn.Module):
 
     @property
     def cast_predicate(self):
-        # Router correction biases are float32 in the checkpoint (~200); bfloat16 cannot separate them.
+        # Router correction biases (~200) and router gate weights stay float32 to avoid precision loss and per-step casts.
         def predicate(key: str) -> bool:
-            return "e_score_correction_bias" not in key
+            return "e_score_correction_bias" not in key and not key.endswith(".mlp.gate.weight")
 
         return predicate
 

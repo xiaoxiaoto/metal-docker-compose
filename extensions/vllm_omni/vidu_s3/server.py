@@ -57,6 +57,9 @@ from vidu_s3_metal.quantization import apply_dynamic_quantization, validate_opti
 LOGGER = logging.getLogger("vidu_s3_metal.server")
 
 _PROMPT_CACHE_MAX = 32
+_PROMPT_DISK_CACHE_MAX = 64
+_PROMPT_CACHE_DIR = Path.home() / "Library/Application Support/vidu-s3-shared/prompt-cache"
+_MEDIA_CACHE_MAX = 8
 _T5GEMMA_HEADROOM_BYTES = 22 * 1024**3
 _REFINER_HEADROOM_BYTES = 22 * 1024**3
 _STREAM_FORMATS = {
@@ -408,7 +411,13 @@ class ViduS3MetalRunner:
         # Resident MLX components (loaded lazily on first request, kept warm until service stops).
         self._mlx_backbone: ViduS3AvatarMLXBackbone | ViduS3EditingMLXBackbone | None = None
         self._light_vae = None
+        self._dac_vae = None
+        self._wav2vec = None
         self._prompt_cache: OrderedDict[str, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._audio_feat_cache: OrderedDict[tuple[str, float], tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._image_latent_cache: OrderedDict[tuple[str, int, int], torch.Tensor] = OrderedDict()
+        self._video_latent_cache: OrderedDict[tuple[str, str, int | None], tuple[torch.Tensor, int, int, int]] = OrderedDict()
+        _PROMPT_CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._validate_layout()
 
     @property
@@ -446,6 +455,82 @@ class ViduS3MetalRunner:
             self._mlx_backbone.release()
             self._mlx_backbone = None
             _cleanup_devices()
+        if self._dac_vae is not None:
+            self._dac_vae.release()
+            self._dac_vae = None
+        if self._wav2vec is not None:
+            self._wav2vec.release()
+            self._wav2vec = None
+
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    @staticmethod
+    def _load_prompt_from_disk(key: str) -> tuple[torch.Tensor, torch.Tensor] | None:
+        import os
+
+        path = _PROMPT_CACHE_DIR / f"{key}.pt"
+        if not path.is_file() or path.is_symlink():
+            return None
+        try:
+            st = path.stat()
+            if st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+                return None
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+            if (
+                isinstance(payload, (list, tuple))
+                and len(payload) == 2
+                and isinstance(payload[0], torch.Tensor)
+                and isinstance(payload[1], torch.Tensor)
+            ):
+                os.utime(path, None)
+                return payload[0], payload[1]
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _save_prompt_to_disk(key: str, hidden: torch.Tensor, mask: torch.Tensor) -> None:
+        import os
+
+        try:
+            _PROMPT_CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = _PROMPT_CACHE_DIR / f"{key}.pt"
+            with tempfile.NamedTemporaryFile(dir=_PROMPT_CACHE_DIR, prefix=".pc-", suffix=".tmp", delete=False) as tf:
+                tmp = Path(tf.name)
+            try:
+                os.chmod(tmp, 0o600)
+                torch.save((hidden.cpu().contiguous(), mask.cpu().contiguous()), tmp)
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            files = sorted(
+                (p for p in _PROMPT_CACHE_DIR.glob("*.pt") if p.is_file() and not p.is_symlink()),
+                key=lambda p: p.stat().st_mtime,
+            )
+            while len(files) > _PROMPT_DISK_CACHE_MAX:
+                victim = files.pop(0)
+                victim.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _ensure_avatar_audio_encoders(self):
+        from engine.audio_vae import DacAudioVAE
+        from engine.wav2vec import Wav2Vec2Encoder
+
+        if self._dac_vae is None:
+            self._dac_vae = DacAudioVAE.from_config(
+                {"path": str(self.vidu_root / "audio_vae"), "device": "cpu", "dtype": "fp32"}
+            )
+        if self._wav2vec is None:
+            # FP32 uses Apple Accelerate AMX instead of slow scalar CPU bf16 emulation.
+            self._wav2vec = Wav2Vec2Encoder(str(self.wav2vec_dir), device="cpu", dtype="fp32")
+        return self._dac_vae, self._wav2vec
 
     def _ensure_light_vae(self):
         if self._light_vae is None:
@@ -498,9 +583,16 @@ class ViduS3MetalRunner:
             normalized_segments.append((seg.start, seg.end, norm_prompt, key))
             if key in self._prompt_cache:
                 self._prompt_cache.move_to_end(key)
-            elif key not in seen_missing:
-                seen_missing.add(key)
-                missing.append(norm_prompt)
+            else:
+                disk_hit = self._load_prompt_from_disk(key)
+                if disk_hit is not None:
+                    self._prompt_cache[key] = disk_hit
+                    self._prompt_cache.move_to_end(key)
+                    while len(self._prompt_cache) > _PROMPT_CACHE_MAX:
+                        self._prompt_cache.popitem(last=False)
+                elif key not in seen_missing:
+                    seen_missing.add(key)
+                    missing.append(norm_prompt)
 
         if not missing:
             LOGGER.info("[%s] Prompt cache hit (%d segment(s))", self.model_id, len(normalized_segments))
@@ -553,6 +645,7 @@ class ViduS3MetalRunner:
                     key = prompt_text_cache_key(norm_prompt)
                     self._prompt_cache[key] = (seg_hidden, seg_mask)
                     self._prompt_cache.move_to_end(key)
+                    self._save_prompt_to_disk(key, seg_hidden, seg_mask)
                 while len(self._prompt_cache) > _PROMPT_CACHE_MAX:
                     self._prompt_cache.popitem(last=False)
 
@@ -655,41 +748,54 @@ class ViduS3MetalRunner:
         need_hr_ref: bool,
     ) -> dict:
         from engine.apps.media import _build_avatar_audio, frames_for_duration, load_audio, load_image, resolve_resolution
-        from engine.audio_vae import DacAudioVAE
-        from engine.wav2vec import Wav2Vec2Encoder
 
         captions = self._encode_prompts(prompt, duration)
         height, width = resolve_resolution(resolution, image_path)
-        pixels = load_image(image_path, height, width)
-        hr_image = load_image(image_path, 2 * height, 2 * width) if need_hr_ref else None
         audio = load_audio(audio_path)
         samples = round(48000 * duration)
         if audio.shape[-1] < samples:
             raise ValueError(f"Driving audio is shorter than requested duration={duration}s")
         audio = audio[..., :samples]
 
-        dac = DacAudioVAE.from_config({"path": str(self.vidu_root / "audio_vae"), "device": "cpu", "dtype": "fp32"})
-        speech = Wav2Vec2Encoder(str(self.wav2vec_dir), device="cpu", dtype="bf16")
-        try:
+        audio_key = (self._file_sha256(audio_path), float(duration))
+        cached_audio = self._audio_feat_cache.get(audio_key)
+        if cached_audio is not None:
+            self._audio_feat_cache.move_to_end(audio_key)
+            audio_ref, speech_cond = cached_audio
+        else:
+            dac, speech = self._ensure_avatar_audio_encoders()
             features = _build_avatar_audio(audio, duration, dac, speech, torch.device("cpu"))
-        finally:
-            dac.release()
-            speech.release()
-            del dac, speech
-            gc.collect()
-        audio_ref, speech_cond = features[:, :64], features[:, 64:]
+            audio_ref, speech_cond = features[:, :64], features[:, 64:]
+            self._audio_feat_cache[audio_key] = (audio_ref, speech_cond)
+            self._audio_feat_cache.move_to_end(audio_key)
+            while len(self._audio_feat_cache) > _MEDIA_CACHE_MAX:
+                self._audio_feat_cache.popitem(last=False)
 
-        vae = self._ensure_light_vae()
-        try:
-            source_latent = vae.encode_single_image(pixels.to(self.device, dtype=vae.dtype)).transpose(1, 2).cpu()
-            hr_reference = (
-                vae.encode_single_image(hr_image.to(self.device, dtype=vae.dtype)).transpose(1, 2).cpu()
-                if hr_image is not None
-                else None
-            )
-        finally:
-            del pixels, hr_image
-            device_empty_cache("mps")
+        img_sha = self._file_sha256(image_path)
+        src_key = (img_sha, int(height), int(width))
+        hr_key = (img_sha, int(2 * height), int(2 * width))
+        source_latent = self._image_latent_cache.get(src_key)
+        hr_reference = self._image_latent_cache.get(hr_key) if need_hr_ref else None
+        if source_latent is not None:
+            self._image_latent_cache.move_to_end(src_key)
+        if hr_reference is not None:
+            self._image_latent_cache.move_to_end(hr_key)
+        if source_latent is None or (need_hr_ref and hr_reference is None):
+            vae = self._ensure_light_vae()
+            if source_latent is None:
+                pixels = load_image(image_path, height, width)
+                source_latent = vae.encode_single_image(pixels.to(self.device, dtype=vae.dtype)).transpose(1, 2).cpu()
+                del pixels
+                self._image_latent_cache[src_key] = source_latent
+                self._image_latent_cache.move_to_end(src_key)
+            if need_hr_ref and hr_reference is None:
+                hr_image = load_image(image_path, 2 * height, 2 * width)
+                hr_reference = vae.encode_single_image(hr_image.to(self.device, dtype=vae.dtype)).transpose(1, 2).cpu()
+                del hr_image
+                self._image_latent_cache[hr_key] = hr_reference
+                self._image_latent_cache.move_to_end(hr_key)
+            while len(self._image_latent_cache) > _MEDIA_CACHE_MAX:
+                self._image_latent_cache.popitem(last=False)
 
         return {
             "captions": captions,
@@ -716,32 +822,57 @@ class ViduS3MetalRunner:
         from engine.apps.validate_transformers import load_editing_video
 
         frame_limit = max(1, round(duration * 24)) if duration is not None else None
-        pixels = load_editing_video(video_path, resolution, frame_limit)
-        expected_frames, height, width = pixels.shape[-3:]
-        actual_duration = expected_frames / 24.0
-        captions = self._encode_prompts(
-            prompt,
-            actual_duration,
-            num_reference_images=len(reference_paths),
-        )
-
-        inference_frames = max(9, expected_frames)
-        inference_frames += (1 - inference_frames) % 4
-        if padding := inference_frames - expected_frames:
-            last_frame = pixels[:, :, -1:].expand(-1, -1, padding, -1, -1)
-            pixels = torch.cat((pixels, last_frame), dim=2)
-        reference_pixels = tuple(load_editing_reference(p, resolution) for p in reference_paths)
-
-        vae = self._ensure_light_vae()
-        try:
-            source_latent = vae.encode_only(pixels.to(self.device, dtype=vae.dtype)).transpose(1, 2).cpu()
-            ref_latents = tuple(
-                vae.encode_single_image(ref.to(self.device, dtype=vae.dtype)).transpose(1, 2).cpu()
-                for ref in reference_pixels
+        vid_key = (self._file_sha256(video_path), resolution, frame_limit)
+        cached_vid = self._video_latent_cache.get(vid_key)
+        if cached_vid is not None:
+            self._video_latent_cache.move_to_end(vid_key)
+            source_latent, expected_frames, height, width = cached_vid
+            actual_duration = expected_frames / 24.0
+            captions = self._encode_prompts(
+                prompt,
+                actual_duration,
+                num_reference_images=len(reference_paths),
             )
-        finally:
-            del pixels, reference_pixels
-            device_empty_cache("mps")
+        else:
+            pixels = load_editing_video(video_path, resolution, frame_limit)
+            expected_frames, height, width = pixels.shape[-3:]
+            actual_duration = expected_frames / 24.0
+            captions = self._encode_prompts(
+                prompt,
+                actual_duration,
+                num_reference_images=len(reference_paths),
+            )
+            inference_frames = max(9, expected_frames)
+            inference_frames += (1 - inference_frames) % 4
+            if padding := inference_frames - expected_frames:
+                last_frame = pixels[:, :, -1:].expand(-1, -1, padding, -1, -1)
+                pixels = torch.cat((pixels, last_frame), dim=2)
+            vae = self._ensure_light_vae()
+            source_latent = vae.encode_only(pixels.to(self.device, dtype=vae.dtype)).transpose(1, 2).cpu()
+            del pixels
+            self._video_latent_cache[vid_key] = (source_latent, expected_frames, height, width)
+            self._video_latent_cache.move_to_end(vid_key)
+            while len(self._video_latent_cache) > _MEDIA_CACHE_MAX:
+                self._video_latent_cache.popitem(last=False)
+
+        ref_latents_list = []
+        for ref_p in reference_paths:
+            ref_key = (self._file_sha256(ref_p), -1, int(resolution))
+            cached_ref = self._image_latent_cache.get(ref_key)
+            if cached_ref is not None:
+                self._image_latent_cache.move_to_end(ref_key)
+                ref_latents_list.append(cached_ref)
+            else:
+                vae = self._ensure_light_vae()
+                ref_px = load_editing_reference(ref_p, resolution)
+                ref_lat = vae.encode_single_image(ref_px.to(self.device, dtype=vae.dtype)).transpose(1, 2).cpu()
+                del ref_px
+                self._image_latent_cache[ref_key] = ref_lat
+                self._image_latent_cache.move_to_end(ref_key)
+                while len(self._image_latent_cache) > _MEDIA_CACHE_MAX:
+                    self._image_latent_cache.popitem(last=False)
+                ref_latents_list.append(ref_lat)
+        ref_latents = tuple(ref_latents_list)
 
         return {
             "captions": captions,
@@ -807,7 +938,6 @@ class ViduS3MetalRunner:
                     prefill_lat = None
                     decoded = vae.streaming_decode_chunk(win[0].to(vae.dtype))
                     frames_np = frames_from_video(decoded.cpu().permute(1, 0, 2, 3).unsqueeze(0))
-                    device_empty_cache("mps")
                     yield idx, lat, frames_np, (time.perf_counter() - t0) * 1000.0
             finally:
                 backbone.reset()
@@ -927,7 +1057,6 @@ class ViduS3MetalRunner:
                     assert vae is not None
                     decoded = vae.streaming_decode_chunk(lat[0].to(vae.dtype))
                     frames_np = frames_from_video(decoded.cpu().permute(1, 0, 2, 3).unsqueeze(0))
-                    device_empty_cache("mps")
                     yield idx, lat, frames_np, (time.perf_counter() - t0) * 1000.0
             finally:
                 backbone.reset()
@@ -1038,37 +1167,124 @@ class ViduS3MetalRunner:
                 chunk_seconds = 4.0 / 24.0
 
             low_res: list[torch.Tensor] = []
-            frame_chunks: list[np.ndarray] = []
             chunk_times: list[float] = []
             ttff_ms: float | None = None
-            for idx, lat, frames_np, elapsed_ms in chunk_iter:
-                if lat is not None:
-                    low_res.append(lat)
-                if frames_np is not None:
-                    if ttff_ms is None:
-                        ttff_ms = (time.perf_counter() - t_req) * 1000.0
-                    frame_chunks.append(frames_np)
-                if idx > 0:
-                    chunk_times.append(elapsed_ms)
+            expected_frames = prep["expected_frames"]
+            out_w, out_h = prep["width"], prep["height"]
+            mux_proc: subprocess.Popen | None = None
+            mux_tmp: tempfile.TemporaryDirectory | None = None
+            emitted = 0
 
-            if refiner:
-                all_frames = self._run_refiner_stage(
-                    low_res=low_res,
-                    seed=seed,
-                    audio_ref=prep.get("audio_ref"),
-                    hr_reference=prep.get("hr_reference"),
-                )[: prep["expected_frames"]]
-                ttff_ms = (time.perf_counter() - t_req) * 1000.0
-            else:
-                all_frames = np.concatenate(frame_chunks, axis=0)[: prep["expected_frames"]]
+            def _start_mux_pipe() -> subprocess.Popen:
+                nonlocal mux_tmp
+                mux_tmp = tempfile.TemporaryDirectory(prefix="vidu-mux-")
+                cmd = [
+                    get_ffmpeg_exe(),
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-s",
+                    f"{out_w}x{out_h}",
+                    "-r",
+                    "24",
+                    "-i",
+                    "pipe:0",
+                ]
+                if audio_mux is not None:
+                    wav_path = Path(mux_tmp.name) / "audio.wav"
+                    padded = torch.cat((audio_mux.new_zeros(1, 2, 2000), audio_mux), dim=-1)[
+                        ..., : expected_frames * 2000
+                    ]
+                    sf.write(wav_path, padded[0].T.numpy(), 48000, subtype="PCM_16")
+                    cmd.extend(["-i", str(wav_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac"])
+                else:
+                    cmd.extend(["-an"])
+                cmd.extend(
+                    [
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "fast",
+                        "-crf",
+                        "16",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-t",
+                        str(expected_frames / 24.0),
+                        "-movflags",
+                        "+faststart",
+                        str(output_path),
+                    ]
+                )
+                return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
-            _mux_complete_mp4(all_frames, output_path, fps=24, audio_tensor=audio_mux)
+            try:
+                for idx, lat, frames_np, elapsed_ms in chunk_iter:
+                    if lat is not None:
+                        low_res.append(lat)
+                    if frames_np is not None:
+                        if ttff_ms is None:
+                            ttff_ms = (time.perf_counter() - t_req) * 1000.0
+                        if not refiner:
+                            if mux_proc is None:
+                                out_h, out_w = int(frames_np.shape[1]), int(frames_np.shape[2])
+                                mux_proc = _start_mux_pipe()
+                            remaining = expected_frames - emitted
+                            if remaining > 0 and mux_proc.stdin is not None:
+                                slice_np = frames_np[:remaining]
+                                try:
+                                    mux_proc.stdin.write(slice_np.tobytes())
+                                except BrokenPipeError:
+                                    pass
+                                emitted += slice_np.shape[0]
+                    if idx > 0:
+                        chunk_times.append(elapsed_ms)
+
+                if refiner:
+                    all_frames = self._run_refiner_stage(
+                        low_res=low_res,
+                        seed=seed,
+                        audio_ref=prep.get("audio_ref"),
+                        hr_reference=prep.get("hr_reference"),
+                    )[:expected_frames]
+                    ttff_ms = (time.perf_counter() - t_req) * 1000.0
+                    out_h, out_w = int(all_frames.shape[1]), int(all_frames.shape[2])
+                    _mux_complete_mp4(all_frames, output_path, fps=24, audio_tensor=audio_mux)
+                elif mux_proc is not None:
+                    assert mux_proc.stdin is not None
+                    try:
+                        mux_proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                    stderr = mux_proc.stderr.read().decode("utf-8", errors="replace") if mux_proc.stderr else ""
+                    rc = mux_proc.wait()
+                    mux_proc = None
+                    if rc != 0:
+                        raise RuntimeError(f"ffmpeg MP4 mux failed ({rc}): {stderr}")
+                else:
+                    raise RuntimeError("No decoded video frames produced")
+            finally:
+                if mux_proc is not None:
+                    try:
+                        if mux_proc.stdin and not mux_proc.stdin.closed:
+                            mux_proc.stdin.close()
+                    except Exception:
+                        pass
+                    mux_proc.kill()
+                    mux_proc.wait()
+                if mux_tmp is not None:
+                    mux_tmp.cleanup()
+
             med_ms = sorted(chunk_times)[len(chunk_times) // 2] if chunk_times else 0.0
             rtf = (med_ms / 1000.0) / chunk_seconds if med_ms > 0 else 0.0
             mlx_mib, mps_mib = _device_memory_telemetry()
             return {
                 "X-Vidu-Engine": "mlx-fp16" if self.use_mlx else "torch-mps-dynamic",
-                "X-Vidu-Resolution": f"{all_frames.shape[2]}x{all_frames.shape[1]}",
+                "X-Vidu-Resolution": f"{out_w}x{out_h}",
                 "X-Vidu-Steps": str(num_steps),
                 "X-Vidu-Refiner": "true" if refiner else "false",
                 "X-Vidu-TeaCache": "true" if teacache else "false",

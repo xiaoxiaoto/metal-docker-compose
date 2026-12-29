@@ -32,7 +32,7 @@
 
 基础 vLLM 的 macOS CPU 构建形态只是 Metal 插件底座，不是模型 CPU fallback。启动检查 MLX Metal 与 Torch MPS，设置 `VLLM_PLUGINS=metal,wevisone_vl_metal`、`PYTORCH_ENABLE_MPS_FALLBACK=0`；不可用就失败，不切 CPU。
 
-启动使用 BF16、`spawn`、eager、同步调度、关闭 prefix caching、`mm-processor-cache-gb=0`；单图、单个生成序列，禁用视频/音频，8192上下文与批 token，`gpu-memory-utilization=0.35`。图像处理预算为 `min_pixels=16384`、`max_pixels=2073600`，沿用官方 engine，而非 processor 的超大默认值。图像 token、提示与生成共享上下文；像素解码还需要重算特征及1024×1024图像分支，不承诺最低内存或吞吐。原图不超过4,194,304像素，先用小图、短输出。
+启动使用 BF16、`spawn`、eager、同步调度、关闭 prefix caching、`mm-processor-cache-gb=1.0`，并在像素任务中启用 worker 内局部 ViT 视觉特征 LRU 缓存与批量 MPS 掩码解码（保持 BF16 主模型与 FP32 `mask_decoder.pt` 像素语义）；单图、单个生成序列，禁用视频/音频，8192上下文与批 token，`gpu-memory-utilization=0.35`。图像处理预算为 `min_pixels=16384`、`max_pixels=2073600`，沿用官方 engine，而非 processor 的超大默认值。图像 token、提示与生成共享上下文；像素解码还需要重算特征及1024×1024图像分支，不承诺最低内存或吞吐。原图不超过4,194,304像素，先用小图、短输出。
 
 公共优化参数仍采用统一 `METAL_*` 合同，但当前像素插件只接受默认空 provider、量化 `off`，明确拒绝 dynamic quantization、ANE、streaming、LoRA、speculative 和多 worker；没有兼容别名、静默覆盖或 CPU fallback。生命周期的 dynamic 仅指按需加载，不是量化。
 
@@ -50,7 +50,7 @@ python3 -I runtime_mgmt/lifecycle_control.py status
 ./stop.sh wevisone
 ```
 
-根入口将本模型按 **dynamic、空闲300秒卸载** 管理，启动预算600秒，加载完成后的请求预算1800秒，总代理超时2400秒。目标准备好不等于模型已驻留；首次推理通过统一入口唤醒，冷状态不出现在聚合模型列表中，单模型身份查询返回503且不会唤醒。完成首次真实请求后再核对身份。不要直连9009做业务推理，否则绕过生命周期保活计数；直连仅用于后端故障定位。
+根入口将本模型按 **dynamic、空闲600秒卸载** 管理，启动预算600秒，加载完成后的请求预算1800秒，总代理超时2400秒。目标准备好不等于模型已驻留；首次推理通过统一入口唤醒，冷状态不出现在聚合模型列表中，单模型身份查询返回503且不会唤醒。完成首次真实请求后再核对身份。不要直连9009做业务推理，否则绕过生命周期保活计数；直连仅用于后端故障定位。
 
 **根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有模型私有 overlay；仅在配置/依赖变化或显式 `--rebuild` 时安全停止依赖模型并重建共享后端（可能中断其他模型在途请求）。** 重建时历史共享环境及私有 overlay 按根合同清理；停止失败不删除、构建失败不回退，权重、下载缓存和日志保留。重建后可用 `./start.sh dynamic` 一次准备全部动态模型，勿为单模型验收启动 `all`。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 

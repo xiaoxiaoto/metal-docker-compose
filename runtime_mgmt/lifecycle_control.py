@@ -877,6 +877,87 @@ def benchmark(model_id, concurrency=1, max_tokens=128):
     }
 
 
+def _probe_json(port, path, timeout=1.5):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        body = response.read(256 * 1024)
+        if response.status != 200:
+            return None
+        return json.loads(body)
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        connection.close()
+
+
+def gate_audit():
+    """Read-only audit of quality gate coverage, Sidecar readiness, and live telemetry across all models."""
+    config = configuration()
+    services = config["services"]
+    rows = {}
+    gated_count = 0
+    running_gates = 0
+    for model_id, item in services.items():
+        cmd = item.get("start_command") or []
+        sidecar_dir = None
+        for idx, token in enumerate(cmd):
+            if token == "--sidecar-dir" and idx + 1 < len(cmd):
+                sidecar_dir = Path(cmd[idx + 1])
+                break
+        path_upstreams = item.get("path_upstreams") or {}
+        gate_ports = sorted(
+            {
+                int(url.rsplit(":", 1)[1])
+                for url in path_upstreams.values()
+                if isinstance(url, str) and ":" in url
+            }
+        )
+        sidecar_name = sidecar_dir.name if sidecar_dir else None
+        plist_path = (
+            Path.home() / "Library/Application Support" / sidecar_name / f"com.local.{sidecar_name}.plist"
+            if sidecar_name and sidecar_name != "vidu-s3-director"
+            else None
+        )
+        has_gate = bool(sidecar_dir and path_upstreams)
+        if has_gate:
+            gated_count += 1
+        health_payload = None
+        metrics_payload = None
+        active_port = gate_ports[0] if gate_ports else None
+        if active_port is not None:
+            health_payload = _probe_json(active_port, "/health")
+            if health_payload is not None:
+                running_gates += 1
+                metrics_payload = _probe_json(active_port, "/metrics")
+        rows[model_id] = {
+            "gated": has_gate,
+            "sidecar": sidecar_name,
+            "sidecar_dir_exists": bool(sidecar_dir and sidecar_dir.is_dir()),
+            "plist_prepared": bool(plist_path and plist_path.is_file()) if plist_path else None,
+            "intercepted_paths": sorted(path_upstreams.keys()),
+            "gate_port": active_port,
+            "running": health_payload is not None,
+            "default_strict": (
+                health_payload.get("default_strict", health_payload.get("strict", False))
+                if isinstance(health_payload, dict)
+                else False
+            ),
+            "health": health_payload,
+            "metrics": metrics_payload,
+        }
+    total = len(services)
+    return {
+        "object": "quality_gate_audit",
+        "total_models": total,
+        "gated_models": gated_count,
+        "coverage_pct": round((gated_count / total) * 100.0, 1) if total else 0.0,
+        "running_gates": running_gates,
+        "models": rows,
+    }
+
+
 def install_autostart():
     agents_dir = AUTOSTART_PLIST.parent
     agents_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -941,6 +1022,7 @@ def main():
             "doctor",
             "roofline",
             "acceleration-audit",
+            "gate-audit",
             "benchmark",
             "install-autostart",
             "uninstall-autostart",
@@ -979,6 +1061,8 @@ def main():
             print(json.dumps(roofline(), ensure_ascii=False, indent=2))
         elif args.action == "acceleration-audit":
             print(json.dumps(acceleration_audit(), ensure_ascii=False, indent=2))
+        elif args.action == "gate-audit":
+            print(json.dumps(gate_audit(), ensure_ascii=False, indent=2))
         elif args.action == "benchmark":
             if not args.model:
                 raise ValueError("benchmark 需要模型 ID（例如 minicpm5-15b-a2.5b 或 h2o-lightning-4b）")

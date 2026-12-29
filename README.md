@@ -7,17 +7,17 @@
 | 请求 / model | 后端 |
 |---|---|
 | `GET /v1/models`（无需 model） | 汇总已就绪后端的模型，返回 OpenAI 标准列表 |
-| 精确路径 `/v1/systemone`（无需 model） | H2O shim，本机 `9002` |
-| 精确路径 `/v1/decisions`（必须 `model=h2o-lightning-4b`） | 经 njs 校验后转 H2O shim，本机 `9002` |
-| `h2o-lightning-4b` | H2O vLLM，`9001`（OpenAI 标准接口） |
-| `higgs-audio-v3-tts-4b` | Higgs Omni，`9003` |
-| `yue2-3b` | YuE2 Omni，`9004` |
-| `moss-transcribe-diarize` | MOSS vLLM，`9005` |
-| `paddleocr-vl-1.8` | PaddleOCR-VL-1.8 vLLM + Metal，`9006` |
-| `qwen-image-2.1-turbo` | Qwen-Image vLLM-Omni + Omni Metal，`9007` |
-| `seedvr2` | SeedVR2 7B FP16，Omni + Omni Metal，`9008` |
-| `wevisone-vl-4b` | WeVisOne-VL-4B vLLM + Metal，`9009`（7 个 `wevisone_task` 任务，含分割与抠图） |
-| `minicpm5-15b-a2.5b` | MiniCPM5-15B-A2.5B (+ DSpark) vLLM + Metal，`9010` |
+| 精确路径 `/v1/systemone`（无需 model） | H2O shim，`9002`（经 `9022` Gate Sidecar 概率与 BOX 定位门禁） |
+| 精确路径 `/v1/decisions`（必须 `model=h2o-lightning-4b`） | 经 njs 校验后转 H2O shim，`9002`（经 `9022` Gate Sidecar 决策概率门禁） |
+| `h2o-lightning-4b` | H2O vLLM，`9001`（OpenAI 标准接口，经 `9022` Gate Sidecar 文本防复读门禁） |
+| `higgs-audio-v3-tts-4b` | Higgs Omni，`9003`（经 `9014` Podcast Sidecar 文本预处理与输出门禁） |
+| `yue2-3b` | YuE2 Omni，`9004`（经 `9015` Gate Sidecar 歌词预处理、自动 ABC 规划与 48 kHz 立体声门禁） |
+| `moss-transcribe-diarize` | MOSS vLLM，`9005`（经 `9018` Gate Sidecar 音频标准化、长音频切片与转写防复读门禁） |
+| `paddleocr-vl-1.8` | PaddleOCR-VL-1.8 vLLM + Metal，`9006`（经 `9019` Gate Sidecar 图像规整、长图切条与输出防复读门禁） |
+| `qwen-image-2.1-turbo` | Qwen-Image vLLM-Omni + Omni Metal，`9007`（经 `9017` Gate Sidecar 前置规整、HTTPS 重定向解析与零显存图像门禁） |
+| `seedvr2` | SeedVR2 7B FP16，Omni + Omni Metal，`9008`（经 `9016` Gate Sidecar 前置规整与有参考画质门禁） |
+| `wevisone-vl-4b` | WeVisOne-VL-4B vLLM + Metal，`9009`（7 个 `wevisone_task` 任务，经 `9020` Gate Sidecar 图像规整与像素/几何门禁） |
+| `minicpm5-15b-a2.5b` | MiniCPM5-15B-A2.5B (+ DSpark) vLLM + Metal，`9010`（经 `9021` Gate Sidecar 思考耗尽/工具调用/JSON 契约与防复读门禁） |
 | `vidu-s3-avatar-mini` | Vidu-S3 Avatar Mini 原生 MLX + MPS 常驻加速，`9011`（经 `9013` Director Sidecar 透明提示词增强） |
 | `vidu-s3-editing-mini` | Vidu-S3 Editing Mini 原生 MLX + MPS 常驻加速，`9012`（经 `9013` Director Sidecar 透明提示词增强） |
 
@@ -115,7 +115,7 @@ H2O 不再保留模型私有的 ANE／动态量化适配器和离线准备器。
 
 WeVisOne 显式配置600秒启动、1800秒请求预算；网关命名路由等待2400秒，以覆盖冷启动与完整推理。公共优化默认关闭，与生命周期 `dynamic` 无关。
 
-每项服务可单独设 `mode`、正数 `idle_timeout`、`startup_timeout`（默认600秒）、`request_timeout`（加载完成后的完整请求预算，默认1800秒；Higgs设为600秒）。`upstream` 与可选 `path_upstreams` 必须为固定 loopback HTTP 地址；`start_command` / `stop_command` 为 argv 数组，不执行 shell，也不拼接请求输入。`ready_path` 默认 `/health`；本部署用 `/v1/models` 和 `ready_model` 核对身份。通用核心可直接运行：
+每项服务可单独设 `mode`、正数 `idle_timeout`、`startup_timeout`（默认600秒）、`request_timeout`（加载完成后的完整请求预算，默认1800秒；Higgs 与两个 Vidu-S3 视频模型设为4200秒）。`upstream` 与可选 `path_upstreams` 必须为固定 loopback HTTP 地址；`start_command` / `stop_command` 为 argv 数组，不执行 shell，也不拼接请求输入。`ready_path` 默认 `/health`；本部署用 `/v1/models` 和 `ready_model` 核对身份。通用核心可直接运行：
 
 ```bash
 python3 -I runtime_mgmt/model_lifecycle.py --config /absolute/path/services.json --port 9000
@@ -138,6 +138,8 @@ python3 -I runtime_mgmt/lifecycle_control.py status
 python3 -I runtime_mgmt/lifecycle_control.py doctor             # 一站式巡检网关、管理器、plist、进程 RSS、vm_stat 内存压缩/交换、磁盘、日志与自启
 python3 -I runtime_mgmt/lifecycle_control.py roofline           # 只读采集本机 Metal Roofline（Decode 带宽 / Prefill TFLOPS / M=1..16 批处理缩放）与 MLX/MPS 分配器回收观测
 python3 -I runtime_mgmt/lifecycle_control.py acceleration-audit # 只读审计 11 个模型的生命周期、批处理并发、前缀缓存、投机解码与优化器/校准器就绪状态
+python3 -I runtime_mgmt/lifecycle_control.py gate-audit         # 只读审计 11 个模型的质量门禁覆盖率、拦截路径、运行健康与实时遥测指标
+python3 -I runtime_mgmt/gate_calibrate.py --input /path/to/golden.jsonl --metric score --direction ge --alpha 0.05 # 基于人工标注金样集执行 Conformal Risk Control 阈值校准
 python3 -I runtime_mgmt/lifecycle_control.py benchmark minicpm5-15b-a2.5b --concurrency 4 --max-tokens 128 # 通过统一入口实测流式 TTFT、TPOT 与并发 Goodput
 python3 -I runtime_mgmt/lifecycle_control.py rotate-logs        # 手动安全 copy-truncate 轮转本机日志（默认 20 MiB × 3 份）
 python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户登录自启代理（uninstall-autostart 移除）
@@ -152,6 +154,38 @@ python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户�
 
 冷启动额外检查保守空闲内存与磁盘：普通模型至少16GiB、Qwen-Image至少36GiB、MiniCPM5至少34GiB、Vidu-S3 Avatar Mini至少28GiB、SeedVR2至少24GiB、Vidu-S3 Editing Mini至少22GiB，plist所在盘至少2GiB。可用内存按系统 `memory_pressure -Q` 与物理内存估算，首次不足时在 10 秒内每秒重采样以平滑进程刚退出后的瞬态抖动，持续不足仍保守拒绝；不主动驱逐其他模型或提高MPS水位。此检查不等于生成峰值保证；单纯串行加载也不能保证多模型并驻可行。SeedVR2保留1800秒启动等待，未准备时不会因配置动态就自动下载。
 
+## 统一质量门禁（透明 Sidecar）
+
+全部 11 个模型均已接入透明质量门禁 Sidecar，**客户端调用完全无感**：继续按原接口请求 `http://127.0.0.1/v1/...`，无需改动 URL、端口、`model` ID 或请求体；各 Sidecar 随主模型动态冷启动自动拉起、空闲卸载时同步关闭，`/v1/models` 仍直连主模型不误唤醒。
+
+- **统一响应头与 Provenance**：所有门禁响应均附加 `X-Quality-Gate`（`pass` / `healed` / `fail-best-effort` / `rejected-strict` / `bypassed-stream`）、`X-Quality-Provenance`（`verified-full` / `verified-degraded` / `rejected` / `unverified`）、`X-Quality-Attempts`、`X-Quality-Score` 与失败时的 `X-Quality-Reason`；默认 Fail-Open（重试耗尽返回最高分候选并标 `verified-degraded`）。
+- **可选请求级覆盖**：支持在 JSON 顶层或 multipart `gate` 表单字段传入 `{"strict": true, "max_retries": 2, ...}` 按次切 Fail-Closed（不达标返回 HTTP 502）或微调门禁参数，Sidecar 转发主模型前自动剥离，不污染上游请求。
+- **审计与离线校准**：`python3 -I runtime_mgmt/lifecycle_control.py gate-audit` 一键汇总全部 11 个模型的门禁覆盖、健康与 `/metrics` 实时遥测；`python3 -I runtime_mgmt/gate_calibrate.py` 支持基于人工标注金样 JSONL 执行 Conformal Risk Control 阈值校准。
+- **各模型门禁细则**：[`h2o-lightning-4b-gate`](composes/h2o-lightning-4b-gate/README.md)（9022）、[`higgs-tts-3-podcast`](composes/higgs-tts-3-podcast/README.md)（9014）、[`yue2-3b-gate`](composes/yue2-3b-gate/README.md)（9015）、[`moss-transcribe-diarize-gate`](composes/moss-transcribe-diarize-gate/README.md)（9018）、[`paddleocr-vl-gate`](composes/paddleocr-vl-gate/README.md)（9019）、[`qwen-image-2.1-turbo-gate`](composes/qwen-image-2.1-turbo-gate/README.md)（9017）、[`seedvr2-gate`](composes/seedvr2-gate/README.md)（9016）、[`wevisone-vl-4b-gate`](composes/wevisone-vl-4b-gate/README.md)（9020）、[`minicpm5-15b-a2.5b-gate`](composes/minicpm5-15b-a2.5b-gate/README.md)（9021）、[`vidu-s3-director`](composes/vidu-s3-director/README.md)（9013）。
+
+核对门禁覆盖与实时遥测，并通过统一入口按次启用 `strict: true` 查看 `X-Quality-*` 响应头（以 `minicpm5-15b-a2.5b` 为例）：
+
+```bash
+python3 -I runtime_mgmt/lifecycle_control.py gate-audit
+
+set -o pipefail
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  'http://127.0.0.1/v1/models'
+
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
+  --get 'http://127.0.0.1/v1/models' \
+  --data-urlencode 'model=minicpm5-15b-a2.5b'
+
+curl --fail-with-body --show-error --connect-timeout 5 --max-time 1800 \
+  --dump-header /tmp/minicpm5-gate-test.headers \
+  'http://127.0.0.1/v1/chat/completions' \
+  --header 'Content-Type: application/json' \
+  --data-binary '{"model":"minicpm5-15b-a2.5b","messages":[{"role":"user","content":"用一句中文介绍 Apple Silicon 统一内存。"}],"temperature":0,"max_tokens":256,"stream":false,"gate":{"strict":true,"max_retries":2}}' | \
+  python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), ensure_ascii=False, indent=2))'
+
+grep -i '^X-Quality-' /tmp/minicpm5-gate-test.headers
+```
+
 
 ## 启停
 
@@ -163,7 +197,7 @@ python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户�
 ./start.sh dynamic     # 准备全部 11 个动态模型，使全部模型随时可按需冷启动
 ./start.sh higgs moss  # 支持多目标；指纹未变时保留已有服务与其他模型私有 overlay
 ./start.sh h2o         # 准备动态 H2O 模型与 shim
-./start.sh higgs       # 准备动态 Higgs
+./start.sh higgs       # 准备动态 Higgs（并拉起 9014 Podcast Sidecar）
 ./start.sh yue2        # 准备动态 YuE2
 ./start.sh moss        # 准备动态 MOSS
 ./start.sh paddleocr   # 准备动态 PaddleOCR-VL-1.8
@@ -174,6 +208,15 @@ python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户�
 ./start.sh viduavatar  # 准备动态 Vidu-S3 Avatar Mini（并拉起 9013 Director Sidecar）
 ./start.sh viduediting # 准备动态 Vidu-S3 Editing Mini（并拉起 9013 Director Sidecar）
 ./start.sh vidudirector # 仅启动/更新 Vidu-S3 Director 提示词增强 Sidecar（9013）
+./start.sh higgspodcast  # 仅启动/更新 Higgs 播客文本预处理与输出门禁 Sidecar（9014）
+./start.sh yue2gate      # 仅启动/更新 YuE2 歌词/ABC/声学门禁 Sidecar（9015）
+./start.sh seedvr2gate   # 仅启动/更新 SeedVR2 前置规整与有参考画质门禁 Sidecar（9016）
+./start.sh qwenimagegate # 仅启动/更新 Qwen-Image 前置规整与图像质量门禁 Sidecar（9017）
+./start.sh mossgate      # 仅启动/更新 MOSS 音频标准化、切片与转写门禁 Sidecar（9018）
+./start.sh paddleocrgate # 仅启动/更新 PaddleOCR 图像规整、长图切条与防复读门禁 Sidecar（9019）
+./start.sh wevisonegate  # 仅启动/更新 WeVisOne 图像规整与像素/几何门禁 Sidecar（9020）
+./start.sh minicpm5gate  # 仅启动/更新 MiniCPM5 思考/工具/JSON 与防复读门禁 Sidecar（9021）
+./start.sh h2ogate       # 仅启动/更新 H2O 决策概率/BOX 与文本门禁 Sidecar（9022）
 ./start.sh all         # 按顺序准备全部 11 个动态目标
 ./start.sh lifecycle   # 仅启动/校验生命周期管理器
 ./start.sh --rebuild dynamic  # 强制安全停服、清理历史环境并重建共享后端后再准备全部动态模型
@@ -197,6 +240,15 @@ python3 -I runtime_mgmt/lifecycle_control.py install-autostart  # 安装用户�
 ./stop.sh viduavatar   # 只停止 Vidu-S3 Avatar Mini
 ./stop.sh viduediting  # 只停止 Vidu-S3 Editing Mini
 ./stop.sh vidudirector # 只停止 Vidu-S3 Director Sidecar（9013）
+./stop.sh higgspodcast  # 只停止 Higgs Podcast Sidecar（9014；停止后 Higgs 统一入口不可用）
+./stop.sh yue2gate      # 只停止 YuE2 Gate Sidecar（9015）
+./stop.sh seedvr2gate   # 只停止 SeedVR2 Gate Sidecar（9016）
+./stop.sh qwenimagegate # 只停止 Qwen-Image Gate Sidecar（9017）
+./stop.sh mossgate      # 只停止 MOSS Gate Sidecar（9018）
+./stop.sh paddleocrgate # 只停止 PaddleOCR Gate Sidecar（9019）
+./stop.sh wevisonegate  # 只停止 WeVisOne Gate Sidecar（9020）
+./stop.sh minicpm5gate  # 只停止 MiniCPM5 Gate Sidecar（9021）
+./stop.sh h2ogate       # 只停止 H2O Gate Sidecar（9022）
 ./stop.sh lifecycle    # 安全停止管理器；有在途请求则拒绝
 ./stop.sh all          # 停止总代理、管理器及全部模型
 ./stop.sh --help

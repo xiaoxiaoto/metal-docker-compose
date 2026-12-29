@@ -42,7 +42,13 @@ from prompts import (
     plan_avatar_segments,
     validate_enhanced_prompt,
 )
-from quality_gate import QualityReport, evaluate_video_quality
+from quality_gate import (
+    QualityReport,
+    evaluate_video_quality,
+    extract_vlm_keyframes,
+    merge_vlm_video_verdict,
+    parse_vlm_video_verdict,
+)
 
 logging.basicConfig(
     level=os.environ.get("VIDU_DIRECTOR_LOG_LEVEL", "INFO").upper(),
@@ -103,6 +109,8 @@ def _env_int(name: str, default: int, minimum: int = 0, maximum: int = 10) -> in
 @dataclass(frozen=True)
 class DirectorConfig:
     lifecycle_url: str
+    avatar_upstream_url: str
+    editing_upstream_url: str
     api_base: str
     api_key: str
     api_model: str
@@ -118,6 +126,8 @@ class DirectorConfig:
     quality_gate_enabled: bool
     quality_max_retries: int
     quality_strict: bool
+    quality_vlm_judge: bool
+    quality_vlm_min_score: int
     upstream_timeout: float
 
     @property
@@ -128,12 +138,14 @@ class DirectorConfig:
     def from_env(cls) -> DirectorConfig:
         return cls(
             lifecycle_url=os.environ.get("VIDU_LIFECYCLE_URL", "http://host.docker.internal:9000").rstrip("/"),
+            avatar_upstream_url=os.environ.get("VIDU_AVATAR_UPSTREAM_URL", "http://host.docker.internal:9011").rstrip("/"),
+            editing_upstream_url=os.environ.get("VIDU_EDITING_UPSTREAM_URL", "http://host.docker.internal:9012").rstrip("/"),
             api_base=os.environ.get("VIDU_DIRECTOR_API_BASE", "").strip().rstrip("/"),
             api_key=os.environ.get("VIDU_DIRECTOR_API_KEY", "").strip(),
             api_model=os.environ.get("VIDU_DIRECTOR_MODEL", "qwen-vl-max").strip() or "qwen-vl-max",
             external_timeout=_env_float("VIDU_DIRECTOR_EXTERNAL_TIMEOUT", 60.0),
             external_vision=_env_bool("VIDU_DIRECTOR_VISION", True),
-            local_enabled=_env_bool("VIDU_DIRECTOR_LOCAL_ENABLED", True),
+            local_enabled=_env_bool("VIDU_DIRECTOR_LOCAL_ENABLED", False),
             local_model=os.environ.get("VIDU_DIRECTOR_LOCAL_MODEL", "minicpm5-15b-a2.5b").strip()
             or "minicpm5-15b-a2.5b",
             local_timeout=_env_float("VIDU_DIRECTOR_LOCAL_TIMEOUT", 180.0),
@@ -144,6 +156,8 @@ class DirectorConfig:
             quality_gate_enabled=_env_bool("VIDU_DIRECTOR_QUALITY_GATE", True),
             quality_max_retries=_env_int("VIDU_DIRECTOR_QUALITY_MAX_RETRIES", 2, minimum=0, maximum=4),
             quality_strict=_env_bool("VIDU_DIRECTOR_QUALITY_STRICT", False),
+            quality_vlm_judge=_env_bool("VIDU_DIRECTOR_VLM_JUDGE", False),
+            quality_vlm_min_score=_env_int("VIDU_DIRECTOR_VLM_MIN_SCORE", 3, minimum=1, maximum=5),
             upstream_timeout=_env_float("VIDU_DIRECTOR_UPSTREAM_TIMEOUT", 4200.0),
         )
 
@@ -540,12 +554,35 @@ def _filter_headers(headers: Any) -> dict[str, str]:
     }
 
 
-async def _proxy_raw_request(request: Request, target_path: str) -> Response:
-    url = f"{CONFIG.lifecycle_url}{target_path}"
+def _upstream_for_service(service_name: str) -> str:
+    if service_name == "vidu-s3-avatar-mini":
+        return CONFIG.avatar_upstream_url
+    if service_name == "vidu-s3-editing-mini":
+        return CONFIG.editing_upstream_url
+    return CONFIG.lifecycle_url
+
+
+async def _proxy_raw_request(request: Request, target_path: str, target_service: str = "") -> Response:
+    body = await request.body()
+    resolved = (
+        target_service
+        or request.headers.get(SELECTOR_HEADER, "")
+        or request.query_params.get("model", "")
+    ).strip()
+    if not resolved and body and "application/json" in request.headers.get("content-type", "").lower():
+        try:
+            payload = json.loads(body)
+        except Exception:
+            payload = None
+        if isinstance(payload, dict) and payload.get("model"):
+            resolved = str(payload["model"]).strip()
+    upstream_base = _upstream_for_service(resolved)
+    url = f"{upstream_base}{target_path}"
     if request.url.query:
         url = f"{url}?{request.url.query}"
-    body = await request.body()
     headers = _filter_headers(request.headers)
+    if upstream_base == CONFIG.lifecycle_url and resolved:
+        headers[SELECTOR_HEADER] = resolved
     client = httpx.AsyncClient(timeout=CONFIG.upstream_timeout)
     try:
         upstream_req = client.build_request(request.method, url, headers=headers, content=body)
@@ -575,6 +612,86 @@ async def _proxy_raw_request(request: Request, target_path: str) -> Response:
     )
 
 
+from collections import Counter as _TelemetryCounter
+import threading as _telemetry_threading
+
+_TELEMETRY_LOCK = _telemetry_threading.Lock()
+_TELEMETRY: dict[str, Any] = {
+    "total_requests": 0,
+    "first_pass": 0,
+    "healed": 0,
+    "degraded": 0,
+    "rejected": 0,
+    "bypassed_stream": 0,
+    "bypassed_disabled": 0,
+    "reason_counts": _TelemetryCounter(),
+}
+
+
+def _classify_provenance(gate_val: str, status_code: int) -> tuple[str, str]:
+    low = (gate_val or "").strip().lower()
+    if low == "pass":
+        return "verified-full", "first_pass"
+    if low == "healed":
+        return "verified-full", "healed"
+    if low in ("fail-best-effort", "degraded"):
+        return "verified-degraded", "degraded"
+    if low.startswith("rejected") or status_code == 502:
+        return "rejected", "rejected"
+    if "stream" in low:
+        return "unverified", "bypassed_stream"
+    return "unverified", "bypassed_disabled"
+
+
+@app.middleware("http")
+async def _unified_quality_telemetry(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path in ("/health", "/metrics"):
+        return response
+    gate_val = response.headers.get("X-Vidu-Quality-Gate")
+    if not gate_val:
+        return response
+    provenance, bucket = _classify_provenance(gate_val, response.status_code)
+    response.headers.setdefault("X-Quality-Gate", gate_val)
+    response.headers.setdefault("X-Quality-Provenance", provenance)
+    for src, dst in (
+        ("X-Vidu-Quality-Attempts", "X-Quality-Attempts"),
+        ("X-Vidu-Quality-Score", "X-Quality-Score"),
+        ("X-Vidu-Quality-Reason", "X-Quality-Reason"),
+    ):
+        val = response.headers.get(src)
+        if val:
+            response.headers.setdefault(dst, val)
+    reason_raw = response.headers.get("X-Vidu-Quality-Reason", "")
+    reasons = [r.strip() for r in reason_raw.split(",") if r.strip()]
+    with _TELEMETRY_LOCK:
+        _TELEMETRY["total_requests"] += 1
+        _TELEMETRY[bucket] += 1
+        for r in reasons:
+            _TELEMETRY["reason_counts"][r] += 1
+    return response
+
+
+@app.get("/metrics")
+async def metrics() -> dict[str, Any]:
+    with _TELEMETRY_LOCK:
+        total = _TELEMETRY["total_requests"]
+        return {
+            "object": "gate_metrics",
+            "service": "vidu-s3-director",
+            "default_strict": getattr(CONFIG, "quality_strict", False),
+            "total_requests": total,
+            "first_pass": _TELEMETRY["first_pass"],
+            "healed": _TELEMETRY["healed"],
+            "degraded": _TELEMETRY["degraded"],
+            "rejected": _TELEMETRY["rejected"],
+            "bypassed_stream": _TELEMETRY["bypassed_stream"],
+            "bypassed_disabled": _TELEMETRY["bypassed_disabled"],
+            "first_pass_rate": round(_TELEMETRY["first_pass"] / total, 4) if total else None,
+            "reason_counts": dict(_TELEMETRY["reason_counts"]),
+        }
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
     return {
@@ -587,20 +704,91 @@ async def health() -> dict[str, Any]:
         "local_auto_unload": CONFIG.local_auto_unload,
         "quality_gate_enabled": CONFIG.quality_gate_enabled,
         "quality_max_retries": CONFIG.quality_max_retries,
+        "quality_vlm_judge": CONFIG.quality_vlm_judge and CONFIG.external_configured,
     }
+
+
+async def _run_vlm_video_judge(
+    *,
+    task: str,
+    prompt: str,
+    video_bytes: bytes,
+    portrait_bytes: bytes | None,
+    base_report: QualityReport,
+) -> QualityReport:
+    """L2 Verifier Cascade: external VLM semantic alignment & subject consistency check (zero local VRAM)."""
+    if not base_report.passed or not CONFIG.quality_vlm_judge or not CONFIG.external_configured:
+        return base_report
+    kf_urls = await asyncio.to_thread(extract_vlm_keyframes, video_bytes, duration=base_report.duration)
+    if not kf_urls:
+        return base_report
+    content_parts: list[dict[str, Any]] = [
+        {"type": "text", "text": f"Task: {task}\nPrompt: {prompt[:800]}\nEvaluate the generated video keyframes below."}
+    ]
+    if portrait_bytes:
+        ref_url = await asyncio.to_thread(_image_bytes_to_data_url, portrait_bytes, 512)
+        if ref_url:
+            content_parts.append({"type": "text", "text": "Reference portrait:"})
+            content_parts.append({"type": "image_url", "image_url": {"url": ref_url}})
+    content_parts.append({"type": "text", "text": "Generated keyframes (start, middle, end):"})
+    for url in kf_urls:
+        content_parts.append({"type": "image_url", "image_url": {"url": url}})
+    rubric = (
+        "You are a strict video quality gate judge. Score prompt_alignment (1-5), subject_consistency (1-5), "
+        "temporal_coherence (1-5), and whether severe_distortion (deformed face/hands, broken physics) exists. "
+        'Reply ONLY with JSON: {"prompt_alignment": 1-5, "subject_consistency": 1-5, '
+        '"temporal_coherence": 1-5, "severe_distortion": true/false, "reason": "short"}'
+    )
+    try:
+        async with httpx.AsyncClient(timeout=CONFIG.external_timeout) as client:
+            resp = await client.post(
+                f"{CONFIG.api_base}/chat/completions",
+                headers={"Authorization": f"Bearer {CONFIG.api_key}", "Content-Type": "application/json"},
+                json={
+                    "model": CONFIG.api_model,
+                    "messages": [
+                        {"role": "system", "content": rubric},
+                        {"role": "user", "content": content_parts},
+                    ],
+                    "temperature": 0,
+                    "max_tokens": 180,
+                },
+            )
+        if resp.status_code == 200:
+            raw = resp.json()["choices"][0]["message"]["content"]
+            verdict = parse_vlm_video_verdict(raw, min_score=CONFIG.quality_vlm_min_score)
+            if verdict is not None:
+                return merge_vlm_video_verdict(base_report, verdict)
+    except Exception as exc:
+        LOGGER.warning("external VLM video judge skipped: %s", exc)
+    return base_report
 
 
 @app.post("/v1/videos/sync")
 @app.post("/v1/videos/stream")
 async def intercept_video_request(request: Request) -> Response:
-    target_service = request.headers.get(SELECTOR_HEADER, "").strip()
-    task = SERVICE_TO_TASK.get(target_service)
     content_type = request.headers.get("content-type", "")
-    if task is None or "multipart/form-data" not in content_type.lower():
+    if "multipart/form-data" not in content_type.lower():
         return await _proxy_raw_request(request, request.url.path)
 
+    # Buffer raw body before form() so Starlette caches it if fallback proxying is needed.
+    await request.body()
     form = await request.form()
     items = list(form.multi_items())
+
+    target_service = (
+        request.headers.get(SELECTOR_HEADER, "")
+        or request.query_params.get("model", "")
+    ).strip()
+    if not target_service:
+        for key, value in items:
+            if key == "model" and not hasattr(value, "read"):
+                target_service = str(value).strip()
+                if target_service:
+                    break
+    task = SERVICE_TO_TASK.get(target_service)
+    if task is None:
+        return await _proxy_raw_request(request, request.url.path, target_service=target_service)
 
     raw_prompt: str | None = None
     duration: float | None = None
@@ -671,10 +859,10 @@ async def intercept_video_request(request: Request) -> Response:
             len(final_prompt),
         )
 
-    forward_url = f"{CONFIG.lifecycle_url}{request.url.path}"
+    forward_url = f"{_upstream_for_service(target_service)}{request.url.path}"
     if request.url.query:
         forward_url = f"{forward_url}?{request.url.query}"
-    forward_headers = {SELECTOR_HEADER: target_service}
+    forward_headers: dict[str, str] = {}
 
     def _build_multipart(attempt_fields: list[tuple[str, str]], attempt_prompt: str) -> list[tuple[str, Any]]:
         parts: list[tuple[str, Any]] = [(k, (None, v)) for k, v in attempt_fields]
@@ -719,9 +907,13 @@ async def intercept_video_request(request: Request) -> Response:
         healed_prompt = final_prompt
         if raw_prompt and raw_prompt.strip() and director_mode != "passthrough":
             hint = ""
-            if any("frozen" in r for r in prev_reasons):
+            if any("frozen" in r or "silent_audio" in r for r in prev_reasons):
                 hint = " Maintain clear, natural head turns, expressive eye blinks, and fluid speaking motion."
-            elif any("first_frame_drift" in r or "collapsed" in r for r in prev_reasons):
+            elif any(
+                key in r
+                for r in prev_reasons
+                for key in ("first_frame_drift", "subject_drift", "collapsed", "black_segment", "temporal_flicker")
+            ):
                 hint = " Strictly preserve the first-frame lighting, facial identity, and clean stationary background."
             healed_prompt = build_rule_fallback_prompt(
                 f"{raw_prompt.strip()}{hint}",
@@ -799,6 +991,14 @@ async def intercept_video_request(request: Request) -> Response:
             expected_duration=duration,
             portrait_bytes=portrait_bytes,
         )
+        if report.passed and CONFIG.quality_vlm_judge and CONFIG.external_configured:
+            report = await _run_vlm_video_judge(
+                task=task,
+                prompt=attempt_prompt,
+                video_bytes=body_bytes,
+                portrait_bytes=portrait_bytes,
+                base_report=report,
+            )
         if best_candidate is None or report.score > best_candidate[0].score:
             best_candidate = (report, body_bytes, resp_headers, media_type, attempt)
 

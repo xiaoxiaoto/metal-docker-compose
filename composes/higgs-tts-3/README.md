@@ -58,6 +58,8 @@ Omni `/health` 成功时没有旧服务的 JSON 字段；模型身份通过 `/v1
 
 ## 生成语音
 
+经统一入口的请求先通过 [`higgs-tts-3-podcast`](../higgs-tts-3-podcast/README.md) Sidecar（`127.0.0.1:9014`）：唤醒本模型前执行播客文本预处理（符号清理、官方控制 Token 规则、分层多音字/专词词包），非流式 WAV 输出再经信号 + ASR 内容门禁和有界 seed/temperature 自愈重试，响应头返回 `X-Higgs-Frontend` 与 `X-Higgs-Quality-Gate`。请求体可用顶层 `podcast` 对象按次调整，详见该目录 README。
+
 ```bash
 curl --fail-with-body --show-error --connect-timeout 5 --max-time 10 \
   'http://127.0.0.1/v1/models'
@@ -78,7 +80,9 @@ afplay /tmp/higgs-test.wav
 
 请求字段及错误语义遵循上游 Omni；不再承诺旧适配器的 1000 字符/2048 上下文限制或达到帧上限必定拒绝截断。此 profile 的 stage 0 上下文为 8192，默认 token 上限为 2048。
 
-对于带 `ref_audio` 的非流式请求，Higgs 私有 Omni wheel 内的 `higgs_long_text.py` 自动执行参考音频与 `ref_text` 对齐：当原始参考音频较长（> 10.5 秒）且与完整 `ref_text` 语速一致时，按句末标点权重与静音停顿自动对齐并裁剪出 4.5–10.5 秒的 24 kHz 单声道锚点片段及对应 `ref_text`；当检测到 `ref_audio` 与 `ref_text` 长度明显失配（例如音频被截断但仍传全文）时，自动丢弃失配的 `ref_text` 以避免模型复读参考文本覆盖目标内容（可通过 `extra_params` 传 `align_ref=false` 关闭）。对于超过 85 字符的非流式 `wav`/`pcm` 请求，继续执行服务端长文本管线：轻规范化易错小数/百分比/版本号/频率单位（保留 `<|category:tag|>` 控制标签）→ 不破坏小数/缩写/闭合引号的语义分句 → 纯文本首段自举无损 WAV `ref_audio`+`ref_text` 音色锚定（或沿用对齐后的用户 `ref_audio`）与 Anchor + Rolling-Tail 续写 → 默认采用 `temperature=0.75, top_p=0.90` 稳定采样（可通过 `extra_params` 覆盖，或传 `normalize_text=false` / `auto_anchor=false` / `continuation=false` 关闭对应步骤）→ 保守静音裁剪、±6 dB RMS 响度对齐与平滑拼接。85 字符及以内且无 `ref_audio`（或短参考音频已匹配）的短文本完全绕过分块与规范化，保持与离线校准一致。修改 `higgs_long_text.py` 后须通过根目录 `./start.sh higgs` 重建私有 wheel 并重启服务后生效。
+对于带 `ref_audio` 的非流式请求，Higgs 私有 Omni wheel 内的 `higgs_long_text.py` 自动执行参考音频与 `ref_text` 对齐：当原始参考音频较长（> 10.5 秒）且与完整 `ref_text` 语速一致时，按句末标点权重与静音停顿自动对齐并裁剪出 4.5–10.5 秒的 24 kHz 单声道锚点片段及对应 `ref_text`；当检测到 `ref_audio` 与 `ref_text` 长度明显失配（例如音频被截断但仍传全文）时，自动丢弃失配的 `ref_text` 以避免模型复读参考文本覆盖目标内容（可通过 `extra_params` 传 `align_ref=false` 关闭）。对于超过 85 字符的非流式 `wav`/`pcm` 请求，继续执行服务端长文本管线：轻规范化易错小数/百分比/版本号/频率单位（保留 `<|category:tag|>` 控制标签）→ 不破坏小数/缩写/闭合引号的语义分句 → 纯文本首段自举无损 WAV `ref_audio`+`ref_text` 音色锚定（或沿用对齐后的用户 `ref_audio`）与 Anchor + Rolling-Tail 续写 → 默认采用 `temperature=0.75, top_p=0.90` 稳定采样（可通过 `extra_params` 覆盖，或传 `normalize_text=false` / `auto_anchor=false` / `continuation=false` 关闭对应步骤）→ 保守静音裁剪、±6 dB RMS 响度对齐与平滑拼接。85 字符及以内且无 `ref_audio`（或短参考音频已匹配）的短文本完全绕过分块与规范化，保持与离线校准一致。
+
+所有 Higgs 非流式 `wav`/`pcm` 输出经过信号完整性门禁：空音频、非有限值、静音（峰值 < 1e-3）或数字削波（满幅平顶样本占比 > 0.1% 或连续 ≥ 8 个）被拒绝为 HTTP 500（未显式指定 `seed`/`max_new_tokens` 时上游自动换 seed 重试一次）；短文本只读检查、字节不变。长文本每段先按时长、截断与上述信号缺陷最多重试 3 次，仍不合格即拒绝；拼接后超量程按比例缩放到 −0.5 dBFS 峰值而非硬削波；任一分段截断时 `X-Audio-Truncated: true`。门禁不评估听感、字错率或音色相似度。修改 `higgs_long_text.py` 后须通过根目录 `./start.sh higgs` 重建私有 wheel 并重启服务后生效。
 
 当前仅验证非流式 WAV 的普通文本与参考音频音色克隆；未验证其他编码、HTTP 流式、取消或生产并发，不能据此承诺这些功能。
 

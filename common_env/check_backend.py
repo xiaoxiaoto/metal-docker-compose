@@ -257,6 +257,7 @@ def main():
         "_native/metal/paged_attention_kernels.h",
         "_native/elementwise.metal",
         "_native/diffusion_rotary.metal",
+        "_native/quantized_matmul.metal",
         "_native/THIRD_PARTY_NOTICES.md",
         "_native/ane/ane-emitter.cc",
         "_native/ane/ane-emitter.h",
@@ -288,6 +289,8 @@ def main():
     for dtype in (torch.float32, torch.float16, torch.bfloat16):
         require(aot_kernels._library(dtype) is not None, f"elementwise AOT 未准备：{dtype}")
         require(aot_kernels._diffusion_library(dtype) is not None, f"diffusion AOT 未准备：{dtype}")
+    for dtype in (torch.float16, torch.bfloat16):
+        require(aot_kernels._quant_library(dtype) is not None, f"quantized_matmul AOT 未准备：{dtype}")
     from vllm_omni_metal.ane.runtime import _Bridge
     require(bool(_Bridge().device), "ANE host 工具尚未准备")
     print("共享后端部署验收成功：非 editable 安装、模块与资源、平台接口、CPU 数值合同、MPS 和已构建 launcher 均通过")

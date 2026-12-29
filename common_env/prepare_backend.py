@@ -289,7 +289,7 @@ def prepare(rebuild=False):
         run(str(runtime / "bin/python"), "-I", str(SCRIPTS / "prepare_optimizations.py"))
         run(str(runtime / "bin/python"), "-I", str(SCRIPTS / "prepare_native.py"))
         run(str(runtime / "bin/python"), "-I", "-m", "vllm_omni_metal.ops.mps_attention")
-        run(str(runtime / "bin/python"), "-I", "-m", "vllm_omni_metal.ops.aot_kernels", "--diffusion")
+        run(str(runtime / "bin/python"), "-I", "-m", "vllm_omni_metal.ops.aot_kernels", "--diffusion", "--quantized")
         run(str(runtime / "bin/python"), "-I", "-m", "vllm_omni_metal.ane.build", "--bridge")
         validate(runtime)
         if fingerprint(latest) != key:

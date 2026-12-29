@@ -17,7 +17,7 @@ ANE 和 streaming 同样须显式选择各自 provider 并提供绝对路径 pro
 - 规范模型 ID：**`paddleocr-vl-1.8`**，不是 `PaddlePaddle/PaddleOCR-VL-1.8`、`paddleocr-vl` 或 `PaddleOCR-VL-1.8-0.9B`。下载仓库仍带作者前缀；部署目录名、launchctl label 和启停简称 `paddleocr` 保持不变。
 - 后端只监听 `127.0.0.1:9006`；公开调用及验收走统一入口 `http://127.0.0.1/v1/`。
 
-根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh paddleocr` 或 `./start.sh dynamic` 在冷态调用本目录 `start.sh --prepare-only` 校验权重并生成 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存和日志保留；参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
+根目录将本模型配置为 **dynamic，空闲900秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh paddleocr` 或 `./start.sh dynamic` 在冷态调用本目录 `start.sh --prepare-only` 校验权重并生成 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存和日志保留；参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
 冷模型不在聚合列表中，单模型身份查询返回503且不唤醒；先在根目录查看 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实OCR请求，完成后再检查身份。冷请求另留最多600秒加载预算；不直连9006推理，避免绕过保活计数。
 
@@ -29,7 +29,7 @@ vLLM 与 vllm-metal 也从官方 GitHub 源码安装，分别固定 `vllm-projec
 
 `prepare.py` 只选择官方固定仓库 `~/.cache/modelscope/hub/models/PaddlePaddle/PaddleOCR-VL-1.8/`，不混选其他版本或作者。完整缓存直接使用；没有或不完整则由 ModelScope 下载/补全 `master`，主权重约 1.92 GB，另有 tokenizer/processor 文件。不下载 `PP-DocLayoutV*/` 和评测产物，不删除已有缓存。校验架构、未量化配置、必要文件、文件路径边界、索引与 safetensors 数据边界，不加载张量、不执行缓存代码或 pickle。
 
-启动参数保留官方关闭 prefix caching、`mm-processor-cache-gb=0` 的策略。Metal 资源预算设为单请求/单图、8192 上下文与批 token、`gpu-memory-utilization=0.15`，保持 bfloat16、spawn、eager 和同步调度。不提高 MPS 内存水位。这是**待真机验收的初始预算**，不是性能或最低内存承诺；大图/长输出可能超过上下文，请先测试小图。
+启动参数开启原生分页注意力、prefix caching、`mm-processor-cache-gb=0.5` 与 `VLLM_METAL_COMPILED_MLP=1`。Metal 资源预算设为单请求/单图、8192 上下文与批 token、`gpu-memory-utilization=0.15`，保持 bfloat16、spawn 和同步调度。不提高 MPS 内存水位。这是**待真机验收的初始预算**，不是性能或最低内存承诺；大图/长输出可能超过上下文，请先测试小图。
 
 官方配置需要 `--trust-remote-code` 加载仓库的 processor/config；准备阶段只静态检查，启动阶段会执行这些官方仓库代码。请先审阅缓存中的 Python 文件，只使用可信仓库。`master` 不是固定 revision；完整缓存不自动更新，首次下载需自行核对来源。运行时 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`，不临时下载权重。
 

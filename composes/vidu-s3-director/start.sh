@@ -1,14 +1,20 @@
 #!/bin/bash
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin}"
 cd -- "$(dirname -- "$0")"
 
+build_mode=auto
 for arg in "$@"; do
   case "$arg" in
     -h|--help)
-      echo "用法：$0"
+      echo "用法：$0 [--build|--no-build]"
       echo "启动 Vidu-S3 Director 透明提示词增强 Sidecar（Docker Compose，监听 127.0.0.1:9013）。"
-      echo "可选环境变量：VIDU_DIRECTOR_API_BASE、VIDU_DIRECTOR_API_KEY、VIDU_DIRECTOR_MODEL、VIDU_DIRECTOR_LOCAL_MODEL（默认 minicpm5-15b-a2.5b）。"
+      echo "默认镜像不存在时自动构建，已存在时直接拉起；--build 强制重建，--no-build 跳过重建。"
       exit 0 ;;
+    --build)
+      build_mode=always ;;
+    --no-build)
+      build_mode=never ;;
     *)
       echo "未知参数：${arg}；运行 $0 --help 查看用法。" >&2
       exit 1 ;;
@@ -44,7 +50,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-docker compose build
+if [ "$build_mode" = always ] || { [ "$build_mode" = auto ] && ! docker image inspect local/vidu-s3-director:local >/dev/null 2>&1; }; then
+  docker compose build
+fi
 started=true
 docker compose up -d
 

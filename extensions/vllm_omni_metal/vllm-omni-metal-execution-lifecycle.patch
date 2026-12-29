@@ -1,3 +1,1248 @@
+diff --git a/vllm_omni_metal/_native/diffusion_rotary.metal b/vllm_omni_metal/_native/diffusion_rotary.metal
+index b320e61..5f6bf61 100644
+--- a/vllm_omni_metal/_native/diffusion_rotary.metal
++++ b/vllm_omni_metal/_native/diffusion_rotary.metal
+@@ -143,3 +143,173 @@ kernel void qk_norm_rotary(
+         out[base + col + 1] = DIFFUSION_ELT(imag * cosine + real * sine);
+     }
+ }
++
++// Strided single-dispatch Q/K RMSNorm + partial/full interleaved complex RoPE.
++// Writes contiguous output [B, S, H, D] (or [S, H, D] with B=1) directly from
++// arbitrary non-overlapping strided views (eliminates transpose().contiguous()).
++kernel void qk_rms_norm_rotary_strided(
++    const device DIFFUSION_ELT* query [[buffer(0)]],
++    const device DIFFUSION_ELT* key [[buffer(1)]],
++    const device DIFFUSION_ELT* qw [[buffer(2)]],
++    const device DIFFUSION_ELT* kw [[buffer(3)]],
++    const device float* frequencies [[buffer(4)]],
++    device DIFFUSION_ELT* qout [[buffer(5)]],
++    device DIFFUSION_ELT* kout [[buffer(6)]],
++    constant long* meta [[buffer(7)]],
++    constant float& qeps [[buffer(8)]],
++    constant float& keps [[buffer(9)]],
++    uint2 group [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]],
++    uint simd [[simdgroup_index_in_threadgroup]])
++{
++    // meta layout:
++    //  0: B, 1: S, 2: qheads, 3: kheads, 4: width, 5: rot_dim,
++    //  6: batched_freqs, 7: q_weighted, 8: k_weighted, 9: apply_norm,
++    // 10: qb_stride, 11: qs_stride, 12: qh_stride,
++    // 13: kb_stride, 14: ks_stride, 15: kh_stride,
++    // 16: out_q_b_stride, 17: out_q_s_stride, 18: out_q_h_stride,
++    // 19: out_k_b_stride, 20: out_k_s_stride, 21: out_k_h_stride
++    threadgroup float scratch[8];
++    const uint seq = uint(meta[1]);
++    const uint qheads = uint(meta[2]), kheads = uint(meta[3]);
++    const uint width = uint(meta[4]), rot_dim = uint(meta[5]);
++    const uint heads = qheads + kheads;
++    const uint token = group.y / heads;
++    const uint head = group.y % heads;
++    const uint batch = token / seq;
++    const uint seq_pos = token % seq;
++    const bool isq = head < qheads;
++    const uint local_head = isq ? head : (head - qheads);
++    const bool weighted = meta[isq ? 7 : 8] != 0;
++    const bool apply_norm = meta[9] != 0;
++
++    const device DIFFUSION_ELT* x = isq ? query : key;
++    const device DIFFUSION_ELT* weight = isq ? qw : kw;
++    device DIFFUSION_ELT* out = isq ? qout : kout;
++
++    const ulong in_base = isq
++        ? (ulong(batch) * ulong(meta[10]) + ulong(seq_pos) * ulong(meta[11]) + ulong(local_head) * ulong(meta[12]))
++        : (ulong(batch) * ulong(meta[13]) + ulong(seq_pos) * ulong(meta[14]) + ulong(local_head) * ulong(meta[15]));
++    const ulong out_base = isq
++        ? (ulong(batch) * ulong(meta[16]) + ulong(seq_pos) * ulong(meta[17]) + ulong(local_head) * ulong(meta[18]))
++        : (ulong(batch) * ulong(meta[19]) + ulong(seq_pos) * ulong(meta[20]) + ulong(local_head) * ulong(meta[21]));
++
++    float inverse = 1.0f;
++    if (apply_norm) {
++        float sum = 0.0f;
++        for (uint col = tid; col < width; col += 256) {
++            const float value = float(x[in_base + col]);
++            sum += value * value;
++        }
++        inverse = rsqrt(
++            diffusion_sum(sum, scratch, lane, simd, tid) / width + (isq ? qeps : keps));
++    }
++
++    const uint rot_pairs = rot_dim / 2;
++    const ulong frequency_base = ulong(meta[6] ? token : seq_pos) * rot_pairs;
++    for (uint pair = tid; pair < rot_pairs; pair += 256) {
++        const uint col = 2 * pair;
++        float real = float(x[in_base + col]);
++        float imag = float(x[in_base + col + 1]);
++        if (apply_norm) {
++            const DIFFUSION_ELT nr = DIFFUSION_ELT(real * inverse);
++            const DIFFUSION_ELT ni = DIFFUSION_ELT(imag * inverse);
++            real = weighted ? float(DIFFUSION_ELT(float(nr) * float(weight[col]))) : float(nr);
++            imag = weighted ? float(DIFFUSION_ELT(float(ni) * float(weight[col + 1]))) : float(ni);
++        }
++        const float cosine = frequencies[2 * (frequency_base + pair)];
++        const float sine = frequencies[2 * (frequency_base + pair) + 1];
++        out[out_base + col] = DIFFUSION_ELT(real * cosine - imag * sine);
++        out[out_base + col + 1] = DIFFUSION_ELT(imag * cosine + real * sine);
++    }
++    for (uint col = rot_dim + tid; col < width; col += 256) {
++        float v = float(x[in_base + col]);
++        if (apply_norm) {
++            const DIFFUSION_ELT nv = DIFFUSION_ELT(v * inverse);
++            v = weighted ? float(DIFFUSION_ELT(float(nv) * float(weight[col]))) : float(nv);
++        }
++        out[out_base + col] = DIFFUSION_ELT(v);
++    }
++}
++
++// Strided single-dispatch Q/K RMSNorm + partial/full split-half NeoX RoPE.
++// Uses separate FP32 cos/sin tables of shape [S, rot_dim/2] (or [B, S, rot_dim/2]).
++kernel void neox_qk_rms_norm_rotary_strided(
++    const device DIFFUSION_ELT* query [[buffer(0)]],
++    const device DIFFUSION_ELT* key [[buffer(1)]],
++    const device DIFFUSION_ELT* qw [[buffer(2)]],
++    const device DIFFUSION_ELT* kw [[buffer(3)]],
++    const device float* cos_table [[buffer(4)]],
++    const device float* sin_table [[buffer(5)]],
++    device DIFFUSION_ELT* qout [[buffer(6)]],
++    device DIFFUSION_ELT* kout [[buffer(7)]],
++    constant long* meta [[buffer(8)]],
++    constant float& qeps [[buffer(9)]],
++    constant float& keps [[buffer(10)]],
++    uint2 group [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]],
++    uint simd [[simdgroup_index_in_threadgroup]])
++{
++    threadgroup float scratch[8];
++    const uint seq = uint(meta[1]);
++    const uint qheads = uint(meta[2]), kheads = uint(meta[3]);
++    const uint width = uint(meta[4]), rot_dim = uint(meta[5]);
++    const uint heads = qheads + kheads;
++    const uint token = group.y / heads;
++    const uint head = group.y % heads;
++    const uint batch = token / seq;
++    const uint seq_pos = token % seq;
++    const bool isq = head < qheads;
++    const uint local_head = isq ? head : (head - qheads);
++    const bool weighted = meta[isq ? 7 : 8] != 0;
++    const bool apply_norm = meta[9] != 0;
++
++    const device DIFFUSION_ELT* x = isq ? query : key;
++    const device DIFFUSION_ELT* weight = isq ? qw : kw;
++    device DIFFUSION_ELT* out = isq ? qout : kout;
++
++    const ulong in_base = isq
++        ? (ulong(batch) * ulong(meta[10]) + ulong(seq_pos) * ulong(meta[11]) + ulong(local_head) * ulong(meta[12]))
++        : (ulong(batch) * ulong(meta[13]) + ulong(seq_pos) * ulong(meta[14]) + ulong(local_head) * ulong(meta[15]));
++    const ulong out_base = isq
++        ? (ulong(batch) * ulong(meta[16]) + ulong(seq_pos) * ulong(meta[17]) + ulong(local_head) * ulong(meta[18]))
++        : (ulong(batch) * ulong(meta[19]) + ulong(seq_pos) * ulong(meta[20]) + ulong(local_head) * ulong(meta[21]));
++
++    float inverse = 1.0f;
++    if (apply_norm) {
++        float sum = 0.0f;
++        for (uint col = tid; col < width; col += 256) {
++            const float value = float(x[in_base + col]);
++            sum += value * value;
++        }
++        inverse = rsqrt(
++            diffusion_sum(sum, scratch, lane, simd, tid) / width + (isq ? qeps : keps));
++    }
++
++    const uint half_rot = rot_dim / 2;
++    const ulong frequency_base = ulong(meta[6] ? token : seq_pos) * ulong(half_rot);
++    for (uint i = tid; i < half_rot; i += 256) {
++        float x1 = float(x[in_base + i]);
++        float x2 = float(x[in_base + i + half_rot]);
++        if (apply_norm) {
++            const DIFFUSION_ELT n1 = DIFFUSION_ELT(x1 * inverse);
++            const DIFFUSION_ELT n2 = DIFFUSION_ELT(x2 * inverse);
++            x1 = weighted ? float(DIFFUSION_ELT(float(n1) * float(weight[i]))) : float(n1);
++            x2 = weighted ? float(DIFFUSION_ELT(float(n2) * float(weight[i + half_rot]))) : float(n2);
++        }
++        const float cosine = cos_table[frequency_base + i];
++        const float sine = sin_table[frequency_base + i];
++        out[out_base + i] = DIFFUSION_ELT(x1 * cosine - x2 * sine);
++        out[out_base + i + half_rot] = DIFFUSION_ELT(x2 * cosine + x1 * sine);
++    }
++    for (uint col = rot_dim + tid; col < width; col += 256) {
++        float v = float(x[in_base + col]);
++        if (apply_norm) {
++            const DIFFUSION_ELT nv = DIFFUSION_ELT(v * inverse);
++            v = weighted ? float(DIFFUSION_ELT(float(nv) * float(weight[col]))) : float(nv);
++        }
++        out[out_base + col] = DIFFUSION_ELT(v);
++    }
++}
+diff --git a/vllm_omni_metal/_native/elementwise.metal b/vllm_omni_metal/_native/elementwise.metal
+index ac4f107..a47d5ec 100644
+--- a/vllm_omni_metal/_native/elementwise.metal
++++ b/vllm_omni_metal/_native/elementwise.metal
+@@ -55,6 +55,50 @@ kernel void swiglu_rs_f16(
+   swiglu_generic_(gate, up, out, rows * width, width, out_stride, out_off, gid);
+ }
+ 
++// Vectorized packed SwiGLU for contiguous [rows, 2*width] when width % 4 == 0.
++// Preserves the exact cast-before-up rounding semantics of swiglu_rs_f16.
++kernel void swiglu_rs_vec4(
++    const device ELEMENTWISE_ELT* x    [[buffer(0)]],
++    device ELEMENTWISE_ELT*       out  [[buffer(1)]],
++    constant long*                meta [[buffer(2)]], // rows, width4
++    uint gid [[thread_position_in_grid]])
++{
++  const uint width4 = uint(meta[1]);
++  const uint total4 = uint(meta[0]) * width4;
++  if (gid >= total4) { return; }
++  const uint row = gid / width4;
++  const uint col4 = gid % width4;
++  const device vec<ELEMENTWISE_ELT, 4>* x4 =
++      reinterpret_cast<const device vec<ELEMENTWISE_ELT, 4>*>(x);
++  device vec<ELEMENTWISE_ELT, 4>* o4 =
++      reinterpret_cast<device vec<ELEMENTWISE_ELT, 4>*>(out);
++  const ulong base = ulong(row) * (2ul * ulong(width4)) + ulong(col4);
++  const float4 g = float4(x4[base]);
++  const float4 u = float4(x4[base + width4]);
++  const float4 silu = g / (1.0f + exp(-g));
++  o4[gid] = vec<ELEMENTWISE_ELT, 4>(float4(vec<ELEMENTWISE_ELT, 4>(silu)) * u);
++}
++
++// Fused FP32 SnakeBeta for contiguous [B, C, L] activations.
++// Caller supplies precomputed alpha_exp = exp(alpha) and inv_beta = 1 / (exp(beta) + eps).
++kernel void snake_beta_f32(
++    const device float* x         [[buffer(0)]],
++    const device float* alpha_exp [[buffer(1)]],
++    const device float* inv_beta  [[buffer(2)]],
++    device float*       out       [[buffer(3)]],
++    constant long*      meta      [[buffer(4)]], // total, C, L
++    uint gid [[thread_position_in_grid]])
++{
++  const uint total = uint(meta[0]);
++  if (gid >= total) { return; }
++  const uint C = uint(meta[1]);
++  const uint L = uint(meta[2]);
++  const uint c = (gid / L) % C;
++  const float v = x[gid];
++  const float s = metal::sin(v * alpha_exp[c]);
++  out[gid] = v + (s * s) * inv_beta[c];
++}
++
+ kernel void rope_half_part_ftab_inplace_f16(
+     device ELEMENTWISE_ELT*       x    [[buffer(0)]],
+     const device float*     cosb [[buffer(1)]],
+@@ -168,3 +212,146 @@ kernel void add_rms_norm_f16(
+     summed[base + i] = ELEMENTWISE_ELT(v);
+   }
+ }
++
++// Standalone single-dispatch RMSNorm with FP32 variance reduction.
++// When has_weight == 0, outputs ELEMENTWISE_ELT(x * inv).
++// When has_weight != 0, preserves cast-before-weight ordering.
++kernel void rms_norm_f16(
++    const device ELEMENTWISE_ELT* x      [[buffer(0)]],
++    const device ELEMENTWISE_ELT* weight [[buffer(1)]],
++    device ELEMENTWISE_ELT*       out    [[buffer(2)]],
++    constant int&   H                    [[buffer(3)]],
++    constant float& eps                  [[buffer(4)]],
++    constant int&   has_weight           [[buffer(5)]],
++    uint3 tid      [[threadgroup_position_in_grid]],
++    uint3 ltid     [[thread_position_in_threadgroup]],
++    uint3 tptg     [[threads_per_threadgroup]],
++    uint simd_lid  [[thread_index_in_simdgroup]],
++    uint simd_gid  [[simdgroup_index_in_threadgroup]])
++{
++  const uint base = tid.y * uint(H);
++  const uint lid = ltid.x;
++  const uint tg = tptg.x;
++  const uint nsg = tg / 32;
++  float acc = 0.0f;
++  for (uint i = lid; i < uint(H); i += tg) {
++    const float v = float(x[base + i]);
++    acc += v * v;
++  }
++  acc = simd_sum(acc);
++  threadgroup float partial[32];
++  if (simd_lid == 0) { partial[simd_gid] = acc; }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (simd_gid == 0) {
++    float p = (simd_lid < nsg) ? partial[simd_lid] : 0.0f;
++    p = simd_sum(p);
++    if (simd_lid == 0) { partial[0] = p; }
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  const float inv = rsqrt(partial[0] / float(H) + eps);
++  if (has_weight != 0) {
++    for (uint i = lid; i < uint(H); i += tg) {
++      const ELEMENTWISE_ELT normalized = ELEMENTWISE_ELT(float(x[base + i]) * inv);
++      out[base + i] = ELEMENTWISE_ELT(float(normalized) * float(weight[i]));
++    }
++  } else {
++    for (uint i = lid; i < uint(H); i += tg) {
++      out[base + i] = ELEMENTWISE_ELT(float(x[base + i]) * inv);
++    }
++  }
++}
++
++// Exact FP32 tanh-approximated GELU with optional fused linear bias add.
++kernel void bias_gelu_tanh_f16(
++    const device ELEMENTWISE_ELT* x    [[buffer(0)]],
++    const device ELEMENTWISE_ELT* bias [[buffer(1)]],
++    device ELEMENTWISE_ELT*       out  [[buffer(2)]],
++    constant int& total                [[buffer(3)]],
++    constant int& cols                 [[buffer(4)]],
++    constant int& has_bias             [[buffer(5)]],
++    uint gid [[thread_position_in_grid]])
++{
++  if (gid >= uint(total)) { return; }
++  float v = float(x[gid]);
++  if (has_bias != 0) {
++    v = float(ELEMENTWISE_ELT(v + float(bias[gid % uint(cols)])));
++  }
++  const float kSqrt2OverPi = 0.7978845608028654f;
++  const float kCoeff = 0.044715f;
++  const float inner = kSqrt2OverPi * (v + kCoeff * v * v * v);
++  out[gid] = ELEMENTWISE_ELT(0.5f * v * (1.0f + precise::tanh(inner)));
++}
++
++// Fused NCHW GroupNorm + optional affine + optional SiLU (one threadgroup per (n, group)).
++kernel void group_norm_silu_nchw(
++    const device ELEMENTWISE_ELT* x      [[buffer(0)]],
++    const device ELEMENTWISE_ELT* weight [[buffer(1)]],
++    const device ELEMENTWISE_ELT* bias   [[buffer(2)]],
++    device ELEMENTWISE_ELT*       out    [[buffer(3)]],
++    constant int&   C                    [[buffer(4)]],
++    constant int&   G                    [[buffer(5)]],
++    constant int&   spatial              [[buffer(6)]],
++    constant float& eps                  [[buffer(7)]],
++    constant int&   flags                [[buffer(8)]],  // bit0: has_weight, bit1: has_bias, bit2: apply_silu
++    uint3 tid      [[threadgroup_position_in_grid]],
++    uint3 ltid     [[thread_position_in_threadgroup]],
++    uint3 tptg     [[threads_per_threadgroup]],
++    uint simd_lid  [[thread_index_in_simdgroup]],
++    uint simd_gid  [[simdgroup_index_in_threadgroup]])
++{
++  const uint n = tid.y;
++  const uint g = tid.x;
++  const uint cpg = uint(C) / uint(G);
++  const ulong group_size = ulong(cpg) * ulong(spatial);
++  const ulong c_start = ulong(g) * ulong(cpg);
++  const ulong base = (ulong(n) * ulong(C) + c_start) * ulong(spatial);
++  const uint lid = ltid.x;
++  const uint tg = tptg.x;
++  const uint nsg = tg / 32;
++
++  float sum = 0.0f;
++  float sq_sum = 0.0f;
++  for (ulong i = lid; i < group_size; i += tg) {
++    const float v = float(x[base + i]);
++    sum += v;
++    sq_sum += v * v;
++  }
++  sum = simd_sum(sum);
++  sq_sum = simd_sum(sq_sum);
++  threadgroup float p_sum[32];
++  threadgroup float p_sq[32];
++  if (simd_lid == 0) {
++    p_sum[simd_gid] = sum;
++    p_sq[simd_gid] = sq_sum;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (simd_gid == 0) {
++    float ps = (simd_lid < nsg) ? p_sum[simd_lid] : 0.0f;
++    float pq = (simd_lid < nsg) ? p_sq[simd_lid] : 0.0f;
++    ps = simd_sum(ps);
++    pq = simd_sum(pq);
++    if (simd_lid == 0) {
++      const float mean = ps / float(group_size);
++      const float var = max(pq / float(group_size) - mean * mean, 0.0f);
++      p_sum[0] = mean;
++      p_sq[0] = rsqrt(var + eps);
++    }
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  const float mean = p_sum[0];
++  const float inv = p_sq[0];
++  const bool has_w = (flags & 1) != 0;
++  const bool has_b = (flags & 2) != 0;
++  const bool do_silu = (flags & 4) != 0;
++  for (ulong i = lid; i < group_size; i += tg) {
++    const uint ch = uint(c_start + i / uint(spatial));
++    float v = (float(x[base + i]) - mean) * inv;
++    if (has_w) { v *= float(weight[ch]); }
++    if (has_b) { v += float(bias[ch]); }
++    if (do_silu) {
++      const float vr = float(ELEMENTWISE_ELT(v));
++      v = vr / (1.0f + exp(-vr));
++    }
++    out[base + i] = ELEMENTWISE_ELT(v);
++  }
++}
+diff --git a/vllm_omni_metal/_native/quantized_matmul.metal b/vllm_omni_metal/_native/quantized_matmul.metal
+new file mode 100644
+index 0000000..d5ca638
+--- /dev/null
++++ b/vllm_omni_metal/_native/quantized_matmul.metal
+@@ -0,0 +1,835 @@
++// SPDX-License-Identifier: Apache-2.0
++// Generic Torch-stream Metal affine group-64 W4A16 / W8A16 quantized matrix kernels.
++//   - M == 1: 128-byte coalesced simdgroup QMV (4 rows/simd, 2 simds/TG)
++//   - M >= 2: simdgroup_float8x8 tiled QMM (BM=8, BN=32, BK=64, 4 simds/TG)
++//   - Device-side nonfinite_flag[0] catches any NaN/Inf input or output without per-layer CPU sync.
++
++#include <metal_stdlib>
++#include <metal_simdgroup_matrix>
++using namespace metal;
++
++#ifndef QMV_ELT
++#define QMV_ELT half
++#endif
++
++constant constexpr uint kGroupSize = 64;
++constant constexpr uint kRowsPerSimd = 4;
++constant constexpr uint kSimdsPerTg = 2;
++constant constexpr uint kRowsPerTg = kRowsPerSimd * kSimdsPerTg;  // 8
++
++// ---------------------------------------------------------------------------
++// Single-token QMV (M == 1)
++// ---------------------------------------------------------------------------
++
++kernel void qmv_affine_w4_g64(
++    device const QMV_ELT* x [[buffer(0)]],
++    device const uint32_t* w_packed [[buffer(1)]],
++    device const QMV_ELT* scales [[buffer(2)]],
++    device const QMV_ELT* offsets [[buffer(3)]],
++    device const QMV_ELT* bias [[buffer(4)]],
++    device QMV_ELT* y [[buffer(5)]],
++    device uint32_t* nonfinite_flag [[buffer(6)]],
++    constant uint32_t& M [[buffer(7)]],
++    constant uint32_t& N [[buffer(8)]],
++    constant uint32_t& K [[buffer(9)]],
++    constant uint32_t& has_bias [[buffer(10)]],
++    uint2 tgid [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]
++) {
++    const uint m = tgid.y;
++    const uint sg = tid >> 5;
++    const uint lane = tid & 31;
++    const uint row_base = tgid.x * kRowsPerTg + sg * kRowsPerSimd;
++    if (m >= M || row_base >= N) {
++        return;
++    }
++
++    const uint num_groups = K / kGroupSize;
++    const uint packed_stride = K / 8;
++    const bool valid1 = (row_base + 1) < N;
++    const bool valid2 = (row_base + 2) < N;
++    const bool valid3 = (row_base + 3) < N;
++
++    device const QMV_ELT* x_row = x + size_t(m) * size_t(K);
++    float acc0 = 0.0f;
++    float acc1 = 0.0f;
++    float acc2 = 0.0f;
++    float acc3 = 0.0f;
++    bool bad = false;
++
++    for (uint w_idx = lane; w_idx < packed_stride; w_idx += 32) {
++        const uint g = w_idx >> 3;
++        const uint k_base = w_idx << 3;
++        device const vec<QMV_ELT, 4>* xv =
++            reinterpret_cast<device const vec<QMV_ELT, 4>*>(x_row + k_base);
++        const float4 xa = float4(xv[0]);
++        const float4 xb = float4(xv[1]);
++        const float sum_x = (xa.x + xa.y) + (xa.z + xa.w) + (xb.x + xb.y) + (xb.z + xb.w);
++        if (!isfinite(sum_x)) {
++            bad = true;
++        }
++
++        {
++            const uint n = row_base;
++            const uint32_t word = w_packed[size_t(n) * size_t(packed_stride) + w_idx];
++            const float s = float(scales[size_t(n) * size_t(num_groups) + g]);
++            const float b = float(offsets[size_t(n) * size_t(num_groups) + g]);
++            float dq = xa.x * float(word & 0xFu);
++            dq = fma(xa.y, float((word >> 4) & 0xFu), dq);
++            dq = fma(xa.z, float((word >> 8) & 0xFu), dq);
++            dq = fma(xa.w, float((word >> 12) & 0xFu), dq);
++            dq = fma(xb.x, float((word >> 16) & 0xFu), dq);
++            dq = fma(xb.y, float((word >> 20) & 0xFu), dq);
++            dq = fma(xb.z, float((word >> 24) & 0xFu), dq);
++            dq = fma(xb.w, float((word >> 28) & 0xFu), dq);
++            acc0 += fma(dq, s, sum_x * b);
++        }
++        if (valid1) {
++            const uint n = row_base + 1;
++            const uint32_t word = w_packed[size_t(n) * size_t(packed_stride) + w_idx];
++            const float s = float(scales[size_t(n) * size_t(num_groups) + g]);
++            const float b = float(offsets[size_t(n) * size_t(num_groups) + g]);
++            float dq = xa.x * float(word & 0xFu);
++            dq = fma(xa.y, float((word >> 4) & 0xFu), dq);
++            dq = fma(xa.z, float((word >> 8) & 0xFu), dq);
++            dq = fma(xa.w, float((word >> 12) & 0xFu), dq);
++            dq = fma(xb.x, float((word >> 16) & 0xFu), dq);
++            dq = fma(xb.y, float((word >> 20) & 0xFu), dq);
++            dq = fma(xb.z, float((word >> 24) & 0xFu), dq);
++            dq = fma(xb.w, float((word >> 28) & 0xFu), dq);
++            acc1 += fma(dq, s, sum_x * b);
++        }
++        if (valid2) {
++            const uint n = row_base + 2;
++            const uint32_t word = w_packed[size_t(n) * size_t(packed_stride) + w_idx];
++            const float s = float(scales[size_t(n) * size_t(num_groups) + g]);
++            const float b = float(offsets[size_t(n) * size_t(num_groups) + g]);
++            float dq = xa.x * float(word & 0xFu);
++            dq = fma(xa.y, float((word >> 4) & 0xFu), dq);
++            dq = fma(xa.z, float((word >> 8) & 0xFu), dq);
++            dq = fma(xa.w, float((word >> 12) & 0xFu), dq);
++            dq = fma(xb.x, float((word >> 16) & 0xFu), dq);
++            dq = fma(xb.y, float((word >> 20) & 0xFu), dq);
++            dq = fma(xb.z, float((word >> 24) & 0xFu), dq);
++            dq = fma(xb.w, float((word >> 28) & 0xFu), dq);
++            acc2 += fma(dq, s, sum_x * b);
++        }
++        if (valid3) {
++            const uint n = row_base + 3;
++            const uint32_t word = w_packed[size_t(n) * size_t(packed_stride) + w_idx];
++            const float s = float(scales[size_t(n) * size_t(num_groups) + g]);
++            const float b = float(offsets[size_t(n) * size_t(num_groups) + g]);
++            float dq = xa.x * float(word & 0xFu);
++            dq = fma(xa.y, float((word >> 4) & 0xFu), dq);
++            dq = fma(xa.z, float((word >> 8) & 0xFu), dq);
++            dq = fma(xa.w, float((word >> 12) & 0xFu), dq);
++            dq = fma(xb.x, float((word >> 16) & 0xFu), dq);
++            dq = fma(xb.y, float((word >> 20) & 0xFu), dq);
++            dq = fma(xb.z, float((word >> 24) & 0xFu), dq);
++            dq = fma(xb.w, float((word >> 28) & 0xFu), dq);
++            acc3 += fma(dq, s, sum_x * b);
++        }
++    }
++
++    acc0 = simd_sum(acc0);
++    acc1 = simd_sum(acc1);
++    acc2 = simd_sum(acc2);
++    acc3 = simd_sum(acc3);
++    if (bad) {
++        nonfinite_flag[0] = 1u;
++    }
++
++    if (lane == 0) {
++        device QMV_ELT* y_row = y + size_t(m) * size_t(N) + row_base;
++        const float v0 = acc0 + (has_bias ? float(bias[row_base]) : 0.0f);
++        const QMV_ELT o0 = QMV_ELT(v0);
++        y_row[0] = o0;
++        bool out_bad = !isfinite(float(o0));
++        if (valid1) {
++            const QMV_ELT o1 = QMV_ELT(acc1 + (has_bias ? float(bias[row_base + 1]) : 0.0f));
++            y_row[1] = o1;
++            out_bad = out_bad || !isfinite(float(o1));
++        }
++        if (valid2) {
++            const QMV_ELT o2 = QMV_ELT(acc2 + (has_bias ? float(bias[row_base + 2]) : 0.0f));
++            y_row[2] = o2;
++            out_bad = out_bad || !isfinite(float(o2));
++        }
++        if (valid3) {
++            const QMV_ELT o3 = QMV_ELT(acc3 + (has_bias ? float(bias[row_base + 3]) : 0.0f));
++            y_row[3] = o3;
++            out_bad = out_bad || !isfinite(float(o3));
++        }
++        if (out_bad) {
++            nonfinite_flag[0] = 1u;
++        }
++    }
++}
++
++kernel void qmv_affine_w8_g64(
++    device const QMV_ELT* x [[buffer(0)]],
++    device const uint32_t* w_packed [[buffer(1)]],
++    device const QMV_ELT* scales [[buffer(2)]],
++    device const QMV_ELT* offsets [[buffer(3)]],
++    device const QMV_ELT* bias [[buffer(4)]],
++    device QMV_ELT* y [[buffer(5)]],
++    device uint32_t* nonfinite_flag [[buffer(6)]],
++    constant uint32_t& M [[buffer(7)]],
++    constant uint32_t& N [[buffer(8)]],
++    constant uint32_t& K [[buffer(9)]],
++    constant uint32_t& has_bias [[buffer(10)]],
++    uint2 tgid [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]
++) {
++    const uint m = tgid.y;
++    const uint sg = tid >> 5;
++    const uint lane = tid & 31;
++    const uint row_base = tgid.x * kRowsPerTg + sg * kRowsPerSimd;
++    if (m >= M || row_base >= N) {
++        return;
++    }
++
++    const uint num_groups = K / kGroupSize;
++    const uint packed_stride = K / 4;
++    const bool valid1 = (row_base + 1) < N;
++    const bool valid2 = (row_base + 2) < N;
++    const bool valid3 = (row_base + 3) < N;
++
++    device const QMV_ELT* x_row = x + size_t(m) * size_t(K);
++    float acc0 = 0.0f;
++    float acc1 = 0.0f;
++    float acc2 = 0.0f;
++    float acc3 = 0.0f;
++    bool bad = false;
++
++    for (uint w_idx = lane; w_idx < packed_stride; w_idx += 32) {
++        const uint g = w_idx >> 4;
++        const uint k_base = w_idx << 2;
++        const float4 xv =
++            float4(*reinterpret_cast<device const vec<QMV_ELT, 4>*>(x_row + k_base));
++        const float sum_x = (xv.x + xv.y) + (xv.z + xv.w);
++        if (!isfinite(sum_x)) {
++            bad = true;
++        }
++
++        {
++            const uint n = row_base;
++            const uint32_t word = w_packed[size_t(n) * size_t(packed_stride) + w_idx];
++            const float s = float(scales[size_t(n) * size_t(num_groups) + g]);
++            const float b = float(offsets[size_t(n) * size_t(num_groups) + g]);
++            float dq = xv.x * float(word & 0xFFu);
++            dq = fma(xv.y, float((word >> 8) & 0xFFu), dq);
++            dq = fma(xv.z, float((word >> 16) & 0xFFu), dq);
++            dq = fma(xv.w, float((word >> 24) & 0xFFu), dq);
++            acc0 += fma(dq, s, sum_x * b);
++        }
++        if (valid1) {
++            const uint n = row_base + 1;
++            const uint32_t word = w_packed[size_t(n) * size_t(packed_stride) + w_idx];
++            const float s = float(scales[size_t(n) * size_t(num_groups) + g]);
++            const float b = float(offsets[size_t(n) * size_t(num_groups) + g]);
++            float dq = xv.x * float(word & 0xFFu);
++            dq = fma(xv.y, float((word >> 8) & 0xFFu), dq);
++            dq = fma(xv.z, float((word >> 16) & 0xFFu), dq);
++            dq = fma(xv.w, float((word >> 24) & 0xFFu), dq);
++            acc1 += fma(dq, s, sum_x * b);
++        }
++        if (valid2) {
++            const uint n = row_base + 2;
++            const uint32_t word = w_packed[size_t(n) * size_t(packed_stride) + w_idx];
++            const float s = float(scales[size_t(n) * size_t(num_groups) + g]);
++            const float b = float(offsets[size_t(n) * size_t(num_groups) + g]);
++            float dq = xv.x * float(word & 0xFFu);
++            dq = fma(xv.y, float((word >> 8) & 0xFFu), dq);
++            dq = fma(xv.z, float((word >> 16) & 0xFFu), dq);
++            dq = fma(xv.w, float((word >> 24) & 0xFFu), dq);
++            acc2 += fma(dq, s, sum_x * b);
++        }
++        if (valid3) {
++            const uint n = row_base + 3;
++            const uint32_t word = w_packed[size_t(n) * size_t(packed_stride) + w_idx];
++            const float s = float(scales[size_t(n) * size_t(num_groups) + g]);
++            const float b = float(offsets[size_t(n) * size_t(num_groups) + g]);
++            float dq = xv.x * float(word & 0xFFu);
++            dq = fma(xv.y, float((word >> 8) & 0xFFu), dq);
++            dq = fma(xv.z, float((word >> 16) & 0xFFu), dq);
++            dq = fma(xv.w, float((word >> 24) & 0xFFu), dq);
++            acc3 += fma(dq, s, sum_x * b);
++        }
++    }
++
++    acc0 = simd_sum(acc0);
++    acc1 = simd_sum(acc1);
++    acc2 = simd_sum(acc2);
++    acc3 = simd_sum(acc3);
++    if (bad) {
++        nonfinite_flag[0] = 1u;
++    }
++
++    if (lane == 0) {
++        device QMV_ELT* y_row = y + size_t(m) * size_t(N) + row_base;
++        const QMV_ELT o0 = QMV_ELT(acc0 + (has_bias ? float(bias[row_base]) : 0.0f));
++        y_row[0] = o0;
++        bool out_bad = !isfinite(float(o0));
++        if (valid1) {
++            const QMV_ELT o1 = QMV_ELT(acc1 + (has_bias ? float(bias[row_base + 1]) : 0.0f));
++            y_row[1] = o1;
++            out_bad = out_bad || !isfinite(float(o1));
++        }
++        if (valid2) {
++            const QMV_ELT o2 = QMV_ELT(acc2 + (has_bias ? float(bias[row_base + 2]) : 0.0f));
++            y_row[2] = o2;
++            out_bad = out_bad || !isfinite(float(o2));
++        }
++        if (valid3) {
++            const QMV_ELT o3 = QMV_ELT(acc3 + (has_bias ? float(bias[row_base + 3]) : 0.0f));
++            y_row[3] = o3;
++            out_bad = out_bad || !isfinite(float(o3));
++        }
++        if (out_bad) {
++            nonfinite_flag[0] = 1u;
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Batched / Prefill simdgroup_float8x8 QMM (M >= 2)
++// Tile: BM = 8, BN = 32, BK = 64 (= 1 affine group), 4 simdgroups = 128 threads.
++// Each simdgroup owns one 8x8 output tile -> zero register spilling.
++// ---------------------------------------------------------------------------
++
++kernel void qmm_affine_w4_g64(
++    device const QMV_ELT* x [[buffer(0)]],
++    device const uint32_t* w_packed [[buffer(1)]],
++    device const QMV_ELT* scales [[buffer(2)]],
++    device const QMV_ELT* offsets [[buffer(3)]],
++    device const QMV_ELT* bias [[buffer(4)]],
++    device QMV_ELT* y [[buffer(5)]],
++    device uint32_t* nonfinite_flag [[buffer(6)]],
++    constant uint32_t& M [[buffer(7)]],
++    constant uint32_t& N [[buffer(8)]],
++    constant uint32_t& K [[buffer(9)]],
++    constant uint32_t& has_bias [[buffer(10)]],
++    uint2 tgid [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]
++) {
++    const uint m_base = tgid.y * 8;
++    const uint n_base = tgid.x * 32;
++    if (m_base >= M || n_base >= N) {
++        return;
++    }
++
++    const uint sg = tid >> 5;
++    const uint num_groups = K / kGroupSize;
++    const uint packed_stride = K / 8;
++
++    threadgroup float As[8][64];
++    threadgroup float Bs[32][64];
++
++    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    bool bad = false;
++
++    for (uint g = 0; g < num_groups; ++g) {
++        const uint k_base = g * kGroupSize;
++
++        // 128 threads load 8x64 = 512 elements of x (4 elements per thread).
++        {
++            const uint row = tid >> 4;        // 0..7
++            const uint col4 = (tid & 15) * 4; // 0..60
++            const uint gm = m_base + row;
++            if (gm < M) {
++                const float4 xv = float4(
++                    *reinterpret_cast<device const vec<QMV_ELT, 4>*>(
++                        x + size_t(gm) * size_t(K) + k_base + col4
++                    )
++                );
++                if (!isfinite((xv.x + xv.y) + (xv.z + xv.w))) {
++                    bad = true;
++                }
++                As[row][col4 + 0] = xv.x;
++                As[row][col4 + 1] = xv.y;
++                As[row][col4 + 2] = xv.z;
++                As[row][col4 + 3] = xv.w;
++            } else {
++                As[row][col4 + 0] = 0.0f;
++                As[row][col4 + 1] = 0.0f;
++                As[row][col4 + 2] = 0.0f;
++                As[row][col4 + 3] = 0.0f;
++            }
++        }
++
++        // 128 threads load 32x8 = 256 uint32 words of W4 (2 words = 16 elements per thread).
++        for (uint step = 0; step < 2; ++step) {
++            const uint idx = tid + step * 128;  // 0..255
++            const uint r = idx >> 3;            // 0..31
++            const uint w_lane = idx & 7;        // 0..7
++            const uint gn = n_base + r;
++            const uint col = w_lane * 8;
++            if (gn < N) {
++                const uint32_t word = w_packed[size_t(gn) * size_t(packed_stride) + g * 8 + w_lane];
++                const float s = float(scales[size_t(gn) * size_t(num_groups) + g]);
++                const float b = float(offsets[size_t(gn) * size_t(num_groups) + g]);
++                Bs[r][col + 0] = fma(float(word & 0xFu), s, b);
++                Bs[r][col + 1] = fma(float((word >> 4) & 0xFu), s, b);
++                Bs[r][col + 2] = fma(float((word >> 8) & 0xFu), s, b);
++                Bs[r][col + 3] = fma(float((word >> 12) & 0xFu), s, b);
++                Bs[r][col + 4] = fma(float((word >> 16) & 0xFu), s, b);
++                Bs[r][col + 5] = fma(float((word >> 20) & 0xFu), s, b);
++                Bs[r][col + 6] = fma(float((word >> 24) & 0xFu), s, b);
++                Bs[r][col + 7] = fma(float((word >> 28) & 0xFu), s, b);
++            } else {
++                for (uint j = 0; j < 8; ++j) {
++                    Bs[r][col + j] = 0.0f;
++                }
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // 8 steps of 8x8 hardware simdgroup_multiply_accumulate across BK=64.
++        for (uint kk = 0; kk < 64; kk += 8) {
++            simdgroup_float8x8 a_mat;
++            simdgroup_float8x8 b_mat;
++            simdgroup_load(a_mat, &As[0][kk], 64);
++            simdgroup_load(b_mat, &Bs[sg * 8][kk], 64, ulong2(0, 0), true);
++            simdgroup_multiply_accumulate(acc, a_mat, b_mat, acc);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    // Store 4x (8x8) tiles into Bs[0..7][0..31] scratch and write back with bounds & finite check.
++    threadgroup float* out_tile = &Bs[sg * 8][0];
++    simdgroup_store(acc, out_tile, 64);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // 128 threads write 8x32 = 256 outputs (2 outputs per thread).
++    for (uint step = 0; step < 2; ++step) {
++        const uint idx = tid + step * 128;  // 0..255
++        const uint r_m = idx >> 5;          // 0..7
++        const uint r_n = idx & 31;          // 0..31
++        const uint gm = m_base + r_m;
++        const uint gn = n_base + r_n;
++        if (gm < M && gn < N) {
++            const uint tile_sg = r_n >> 3;
++            const uint local_n = r_n & 7;
++            float val = Bs[tile_sg * 8 + r_m][local_n];
++            if (has_bias) {
++                val += float(bias[gn]);
++            }
++            const QMV_ELT out_v = QMV_ELT(val);
++            y[size_t(gm) * size_t(N) + gn] = out_v;
++            if (!isfinite(float(out_v))) {
++                bad = true;
++            }
++        }
++    }
++    if (bad) {
++        nonfinite_flag[0] = 1u;
++    }
++}
++
++
++kernel void qmm_affine_w8_g64(
++    device const QMV_ELT* x [[buffer(0)]],
++    device const uint32_t* w_packed [[buffer(1)]],
++    device const QMV_ELT* scales [[buffer(2)]],
++    device const QMV_ELT* offsets [[buffer(3)]],
++    device const QMV_ELT* bias [[buffer(4)]],
++    device QMV_ELT* y [[buffer(5)]],
++    device uint32_t* nonfinite_flag [[buffer(6)]],
++    constant uint32_t& M [[buffer(7)]],
++    constant uint32_t& N [[buffer(8)]],
++    constant uint32_t& K [[buffer(9)]],
++    constant uint32_t& has_bias [[buffer(10)]],
++    uint2 tgid [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]
++) {
++    const uint m_base = tgid.y * 8;
++    const uint n_base = tgid.x * 32;
++    if (m_base >= M || n_base >= N) {
++        return;
++    }
++
++    const uint sg = tid >> 5;
++    const uint num_groups = K / kGroupSize;
++    const uint packed_stride = K / 4;
++
++    threadgroup float As[8][64];
++    threadgroup float Bs[32][64];
++
++    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    bool bad = false;
++
++    for (uint g = 0; g < num_groups; ++g) {
++        const uint k_base = g * kGroupSize;
++
++        {
++            const uint row = tid >> 4;
++            const uint col4 = (tid & 15) * 4;
++            const uint gm = m_base + row;
++            if (gm < M) {
++                const float4 xv = float4(
++                    *reinterpret_cast<device const vec<QMV_ELT, 4>*>(
++                        x + size_t(gm) * size_t(K) + k_base + col4
++                    )
++                );
++                if (!isfinite((xv.x + xv.y) + (xv.z + xv.w))) {
++                    bad = true;
++                }
++                As[row][col4 + 0] = xv.x;
++                As[row][col4 + 1] = xv.y;
++                As[row][col4 + 2] = xv.z;
++                As[row][col4 + 3] = xv.w;
++            } else {
++                As[row][col4 + 0] = 0.0f;
++                As[row][col4 + 1] = 0.0f;
++                As[row][col4 + 2] = 0.0f;
++                As[row][col4 + 3] = 0.0f;
++            }
++        }
++
++        // 128 threads load 32x16 = 512 uint32 words of W8 (4 words = 16 elements per thread).
++        for (uint step = 0; step < 4; ++step) {
++            const uint idx = tid + step * 128;  // 0..511
++            const uint r = idx >> 4;            // 0..31
++            const uint w_lane = idx & 15;       // 0..15
++            const uint gn = n_base + r;
++            const uint col = w_lane * 4;
++            if (gn < N) {
++                const uint32_t word = w_packed[size_t(gn) * size_t(packed_stride) + g * 16 + w_lane];
++                const float s = float(scales[size_t(gn) * size_t(num_groups) + g]);
++                const float b = float(offsets[size_t(gn) * size_t(num_groups) + g]);
++                Bs[r][col + 0] = fma(float(word & 0xFFu), s, b);
++                Bs[r][col + 1] = fma(float((word >> 8) & 0xFFu), s, b);
++                Bs[r][col + 2] = fma(float((word >> 16) & 0xFFu), s, b);
++                Bs[r][col + 3] = fma(float((word >> 24) & 0xFFu), s, b);
++            } else {
++                Bs[r][col + 0] = 0.0f;
++                Bs[r][col + 1] = 0.0f;
++                Bs[r][col + 2] = 0.0f;
++                Bs[r][col + 3] = 0.0f;
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (uint kk = 0; kk < 64; kk += 8) {
++            simdgroup_float8x8 a_mat;
++            simdgroup_float8x8 b_mat;
++            simdgroup_load(a_mat, &As[0][kk], 64);
++            simdgroup_load(b_mat, &Bs[sg * 8][kk], 64, ulong2(0, 0), true);
++            simdgroup_multiply_accumulate(acc, a_mat, b_mat, acc);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    threadgroup float* out_tile = &Bs[sg * 8][0];
++    simdgroup_store(acc, out_tile, 64);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (uint step = 0; step < 2; ++step) {
++        const uint idx = tid + step * 128;
++        const uint r_m = idx >> 5;
++        const uint r_n = idx & 31;
++        const uint gm = m_base + r_m;
++        const uint gn = n_base + r_n;
++        if (gm < M && gn < N) {
++            const uint tile_sg = r_n >> 3;
++            const uint local_n = r_n & 7;
++            float val = Bs[tile_sg * 8 + r_m][local_n];
++            if (has_bias) {
++                val += float(bias[gn]);
++            }
++            const QMV_ELT out_v = QMV_ELT(val);
++            y[size_t(gm) * size_t(N) + gn] = out_v;
++            if (!isfinite(float(out_v))) {
++                bad = true;
++            }
++        }
++    }
++    if (bad) {
++        nonfinite_flag[0] = 1u;
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Large-M Prefill simdgroup_float8x8 QMM (M >= 24)
++// Tile: BM = 32, BN = 32, BK = 64 (= 1 affine group), 4 simdgroups = 128 threads.
++// Each simdgroup owns a 16x16 output sub-tile (2x2 simdgroup_float8x8) -> 4x less
++// weight traffic than BM=8 while staying within 16 KiB threadgroup memory.
++// ---------------------------------------------------------------------------
++
++kernel void qmm_large_affine_w4_g64(
++    device const QMV_ELT* x [[buffer(0)]],
++    device const uint32_t* w_packed [[buffer(1)]],
++    device const QMV_ELT* scales [[buffer(2)]],
++    device const QMV_ELT* offsets [[buffer(3)]],
++    device const QMV_ELT* bias [[buffer(4)]],
++    device QMV_ELT* y [[buffer(5)]],
++    device uint32_t* nonfinite_flag [[buffer(6)]],
++    constant uint32_t& M [[buffer(7)]],
++    constant uint32_t& N [[buffer(8)]],
++    constant uint32_t& K [[buffer(9)]],
++    constant uint32_t& has_bias [[buffer(10)]],
++    uint2 tgid [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]
++) {
++    const uint m_base = tgid.y * 32;
++    const uint n_base = tgid.x * 32;
++    if (m_base >= M || n_base >= N) {
++        return;
++    }
++
++    const uint sg = tid >> 5;       // 0..3 -> 2x2 grid of 16x16 sub-tiles
++    const uint sg_m = (sg >> 1) * 16;
++    const uint sg_n = (sg & 1) * 16;
++    const uint num_groups = K / kGroupSize;
++    const uint packed_stride = K / 8;
++
++    threadgroup float As[32][64];
++    threadgroup float Bs[32][64];
++
++    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    bool bad = false;
++
++    for (uint g = 0; g < num_groups; ++g) {
++        const uint k_base = g * kGroupSize;
++
++        // 128 threads load 32x64 = 2048 elements of x (4 float4 = 16 elements per thread).
++        for (uint step = 0; step < 4; ++step) {
++            const uint idx = tid + step * 128;  // 0..511
++            const uint row = idx >> 4;          // 0..31
++            const uint col4 = (idx & 15) * 4;   // 0..60
++            const uint gm = m_base + row;
++            if (gm < M) {
++                const float4 xv = float4(
++                    *reinterpret_cast<device const vec<QMV_ELT, 4>*>(
++                        x + size_t(gm) * size_t(K) + k_base + col4
++                    )
++                );
++                if (!isfinite((xv.x + xv.y) + (xv.z + xv.w))) {
++                    bad = true;
++                }
++                As[row][col4 + 0] = xv.x;
++                As[row][col4 + 1] = xv.y;
++                As[row][col4 + 2] = xv.z;
++                As[row][col4 + 3] = xv.w;
++            } else {
++                As[row][col4 + 0] = 0.0f;
++                As[row][col4 + 1] = 0.0f;
++                As[row][col4 + 2] = 0.0f;
++                As[row][col4 + 3] = 0.0f;
++            }
++        }
++
++        // 128 threads load 32x8 = 256 uint32 words of W4.
++        for (uint step = 0; step < 2; ++step) {
++            const uint idx = tid + step * 128;
++            const uint r = idx >> 3;
++            const uint w_lane = idx & 7;
++            const uint gn = n_base + r;
++            const uint col = w_lane * 8;
++            if (gn < N) {
++                const uint32_t word = w_packed[size_t(gn) * size_t(packed_stride) + g * 8 + w_lane];
++                const float s = float(scales[size_t(gn) * size_t(num_groups) + g]);
++                const float b = float(offsets[size_t(gn) * size_t(num_groups) + g]);
++                Bs[r][col + 0] = fma(float(word & 0xFu), s, b);
++                Bs[r][col + 1] = fma(float((word >> 4) & 0xFu), s, b);
++                Bs[r][col + 2] = fma(float((word >> 8) & 0xFu), s, b);
++                Bs[r][col + 3] = fma(float((word >> 12) & 0xFu), s, b);
++                Bs[r][col + 4] = fma(float((word >> 16) & 0xFu), s, b);
++                Bs[r][col + 5] = fma(float((word >> 20) & 0xFu), s, b);
++                Bs[r][col + 6] = fma(float((word >> 24) & 0xFu), s, b);
++                Bs[r][col + 7] = fma(float((word >> 28) & 0xFu), s, b);
++            } else {
++                for (uint j = 0; j < 8; ++j) {
++                    Bs[r][col + j] = 0.0f;
++                }
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (uint kk = 0; kk < 64; kk += 8) {
++            simdgroup_float8x8 a0, a1, b0, b1;
++            simdgroup_load(a0, &As[sg_m][kk], 64);
++            simdgroup_load(a1, &As[sg_m + 8][kk], 64);
++            simdgroup_load(b0, &Bs[sg_n][kk], 64, ulong2(0, 0), true);
++            simdgroup_load(b1, &Bs[sg_n + 8][kk], 64, ulong2(0, 0), true);
++            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
++            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
++            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
++            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    // Reuse Bs[0..31][0..31] (stride 64) as 32x32 output staging buffer.
++    simdgroup_store(acc00, &Bs[sg_m][sg_n], 64);
++    simdgroup_store(acc01, &Bs[sg_m][sg_n + 8], 64);
++    simdgroup_store(acc10, &Bs[sg_m + 8][sg_n], 64);
++    simdgroup_store(acc11, &Bs[sg_m + 8][sg_n + 8], 64);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // 128 threads write 32x32 = 1024 outputs (8 outputs per thread).
++    for (uint step = 0; step < 8; ++step) {
++        const uint idx = tid + step * 128;  // 0..1023
++        const uint r_m = idx >> 5;          // 0..31
++        const uint r_n = idx & 31;          // 0..31
++        const uint gm = m_base + r_m;
++        const uint gn = n_base + r_n;
++        if (gm < M && gn < N) {
++            float val = Bs[r_m][r_n];
++            if (has_bias) {
++                val += float(bias[gn]);
++            }
++            const QMV_ELT out_v = QMV_ELT(val);
++            y[size_t(gm) * size_t(N) + gn] = out_v;
++            if (!isfinite(float(out_v))) {
++                bad = true;
++            }
++        }
++    }
++    if (bad) {
++        nonfinite_flag[0] = 1u;
++    }
++}
++
++kernel void qmm_large_affine_w8_g64(
++    device const QMV_ELT* x [[buffer(0)]],
++    device const uint32_t* w_packed [[buffer(1)]],
++    device const QMV_ELT* scales [[buffer(2)]],
++    device const QMV_ELT* offsets [[buffer(3)]],
++    device const QMV_ELT* bias [[buffer(4)]],
++    device QMV_ELT* y [[buffer(5)]],
++    device uint32_t* nonfinite_flag [[buffer(6)]],
++    constant uint32_t& M [[buffer(7)]],
++    constant uint32_t& N [[buffer(8)]],
++    constant uint32_t& K [[buffer(9)]],
++    constant uint32_t& has_bias [[buffer(10)]],
++    uint2 tgid [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]
++) {
++    const uint m_base = tgid.y * 32;
++    const uint n_base = tgid.x * 32;
++    if (m_base >= M || n_base >= N) {
++        return;
++    }
++
++    const uint sg = tid >> 5;
++    const uint sg_m = (sg >> 1) * 16;
++    const uint sg_n = (sg & 1) * 16;
++    const uint num_groups = K / kGroupSize;
++    const uint packed_stride = K / 4;
++
++    threadgroup float As[32][64];
++    threadgroup float Bs[32][64];
++
++    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    bool bad = false;
++
++    for (uint g = 0; g < num_groups; ++g) {
++        const uint k_base = g * kGroupSize;
++
++        for (uint step = 0; step < 4; ++step) {
++            const uint idx = tid + step * 128;
++            const uint row = idx >> 4;
++            const uint col4 = (idx & 15) * 4;
++            const uint gm = m_base + row;
++            if (gm < M) {
++                const float4 xv = float4(
++                    *reinterpret_cast<device const vec<QMV_ELT, 4>*>(
++                        x + size_t(gm) * size_t(K) + k_base + col4
++                    )
++                );
++                if (!isfinite((xv.x + xv.y) + (xv.z + xv.w))) {
++                    bad = true;
++                }
++                As[row][col4 + 0] = xv.x;
++                As[row][col4 + 1] = xv.y;
++                As[row][col4 + 2] = xv.z;
++                As[row][col4 + 3] = xv.w;
++            } else {
++                As[row][col4 + 0] = 0.0f;
++                As[row][col4 + 1] = 0.0f;
++                As[row][col4 + 2] = 0.0f;
++                As[row][col4 + 3] = 0.0f;
++            }
++        }
++
++        for (uint step = 0; step < 4; ++step) {
++            const uint idx = tid + step * 128;
++            const uint r = idx >> 4;
++            const uint w_lane = idx & 15;
++            const uint gn = n_base + r;
++            const uint col = w_lane * 4;
++            if (gn < N) {
++                const uint32_t word = w_packed[size_t(gn) * size_t(packed_stride) + g * 16 + w_lane];
++                const float s = float(scales[size_t(gn) * size_t(num_groups) + g]);
++                const float b = float(offsets[size_t(gn) * size_t(num_groups) + g]);
++                Bs[r][col + 0] = fma(float(word & 0xFFu), s, b);
++                Bs[r][col + 1] = fma(float((word >> 8) & 0xFFu), s, b);
++                Bs[r][col + 2] = fma(float((word >> 16) & 0xFFu), s, b);
++                Bs[r][col + 3] = fma(float((word >> 24) & 0xFFu), s, b);
++            } else {
++                Bs[r][col + 0] = 0.0f;
++                Bs[r][col + 1] = 0.0f;
++                Bs[r][col + 2] = 0.0f;
++                Bs[r][col + 3] = 0.0f;
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (uint kk = 0; kk < 64; kk += 8) {
++            simdgroup_float8x8 a0, a1, b0, b1;
++            simdgroup_load(a0, &As[sg_m][kk], 64);
++            simdgroup_load(a1, &As[sg_m + 8][kk], 64);
++            simdgroup_load(b0, &Bs[sg_n][kk], 64, ulong2(0, 0), true);
++            simdgroup_load(b1, &Bs[sg_n + 8][kk], 64, ulong2(0, 0), true);
++            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
++            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
++            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
++            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    simdgroup_store(acc00, &Bs[sg_m][sg_n], 64);
++    simdgroup_store(acc01, &Bs[sg_m][sg_n + 8], 64);
++    simdgroup_store(acc10, &Bs[sg_m + 8][sg_n], 64);
++    simdgroup_store(acc11, &Bs[sg_m + 8][sg_n + 8], 64);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (uint step = 0; step < 8; ++step) {
++        const uint idx = tid + step * 128;
++        const uint r_m = idx >> 5;
++        const uint r_n = idx & 31;
++        const uint gm = m_base + r_m;
++        const uint gn = n_base + r_n;
++        if (gm < M && gn < N) {
++            float val = Bs[r_m][r_n];
++            if (has_bias) {
++                val += float(bias[gn]);
++            }
++            const QMV_ELT out_v = QMV_ELT(val);
++            y[size_t(gm) * size_t(N) + gn] = out_v;
++            if (!isfinite(float(out_v))) {
++                bad = true;
++            }
++        }
++    }
++    if (bad) {
++        nonfinite_flag[0] = 1u;
++    }
++}
+diff --git a/vllm_omni_metal/diffusion/ops.py b/vllm_omni_metal/diffusion/ops.py
+index 8485e18..7070183 100644
+--- a/vllm_omni_metal/diffusion/ops.py
++++ b/vllm_omni_metal/diffusion/ops.py
+@@ -145,11 +145,16 @@ def rms_norm(x, weight, eps):
+ 
+     Low-precision weights cause a cast BEFORE the learned multiplication; FP32
+     weights keep the normalized activation in FP32 even when x is FP16/BF16.
+-    No-weight results return x's dtype. The MPS fused normalization is called
+-    WITHOUT a learned weight so its internal affine cast order cannot leak into
+-    this contract. Other legal inputs retain the decomposed Torch semantics.
++    No-weight results return x's dtype.
+     """
+     if _ENABLED.get() and _supports_fused_rms(x, weight, eps):
++        # Single-dispatch AOT Metal kernel when dtypes match the fast FP16/BF16 contract.
++        if (
++            x.dtype in (torch.float16, torch.bfloat16)
++            and (weight is None or weight.dtype == x.dtype)
++            and aot_kernels.supports_rms_norm(x, weight)
++        ):
++            return _record("rms_norm", "aot", aot_kernels.rms_norm(x, weight, eps))
+         # Only normalize in x's dtype when that is the required pre-affine dtype.
+         normalized_dtype = x.dtype if weight is None else weight.dtype
+         source = x if normalized_dtype == x.dtype else x.float()
 diff --git a/vllm_omni_metal/diffusion/worker.py b/vllm_omni_metal/diffusion/worker.py
 index 75e9678..54c998e 100644
 --- a/vllm_omni_metal/diffusion/worker.py
@@ -110,22 +1355,1014 @@ index 0000000..b52b76d
 +        yield
 +    finally:
 +        pop(token)
+diff --git a/vllm_omni_metal/execution/shm_connector.py b/vllm_omni_metal/execution/shm_connector.py
+index dd7f627..e39f3a6 100644
+--- a/vllm_omni_metal/execution/shm_connector.py
++++ b/vllm_omni_metal/execution/shm_connector.py
+@@ -23,6 +23,9 @@ class MetalSharedMemoryConnector(SharedMemoryConnector):
+             raise PermissionError(
+                 "shared-memory lock directory must be private and owned by this user"
+             )
++        # Keep polling responsive during cross-stage handoffs without burning CPU.
++        if hasattr(self, "get_sleep_s") and isinstance(self.get_sleep_s, int | float):
++            self.get_sleep_s = min(float(self.get_sleep_s), 0.001)
+ 
+     @staticmethod
+     def _physical_key(key):
+diff --git a/vllm_omni_metal/native/attention.py b/vllm_omni_metal/native/attention.py
+index 8d09ca1..9b8c89f 100644
+--- a/vllm_omni_metal/native/attention.py
++++ b/vllm_omni_metal/native/attention.py
+@@ -20,6 +20,8 @@ class MetalAttentionMetadata(AttentionMetadata):
+     query_start_loc: list[int]
+     seq_lens: list[int]
+     block_tables: list[list[int]]
++    _validated_cache_keys: set | None = None
++    _mps_prepared_cache: dict | None = None
+ 
+ 
+ class MetalAttentionMetadataBuilder(AttentionMetadataBuilder):
+@@ -150,32 +152,61 @@ class MetalAttentionImpl(AttentionImpl):
+             or min(kv_cache.shape) <= 0
+         ):
+             raise ValueError("expected paged KV shape [2, blocks, block_size, heads, head_size]")
+-        span = 1
+-        for stride, size in sorted(zip(kv_cache.stride(), kv_cache.shape, strict=True)):
+-            if size > 1:
+-                if stride < span:
+-                    raise ValueError("KV cache strides must not overlap")
+-                span += (size - 1) * stride
+         block_size = kv_cache.shape[2]
+-        used_blocks = set()
+-        # Validate the whole batch before mutating any shared cache page.
+-        for i, length in enumerate(lengths):
+-            if type(length) is not int or length <= 0 or length >= 2**31:
+-                raise ValueError("sequence length must be a positive int32")
+-            if type(starts[i]) is not int or type(starts[i + 1]) is not int:
+-                raise ValueError("query boundaries must be integers")
+-            count = starts[i + 1] - starts[i]
+-            pages = (length + block_size - 1) // block_size
+-            table = tables[i][:pages]
+-            if count <= 0 or count > length or len(table) != pages:
+-                raise ValueError("invalid query length or insufficient block table")
+-            if any(
+-                type(block) is not int or block < 0 or block >= kv_cache.shape[1] for block in table
+-            ):
+-                raise ValueError("block index outside KV allocation")
+-            if len(set(table)) != len(table) or used_blocks.intersection(table):
+-                raise ValueError("KV blocks must not alias within or across requests")
+-            used_blocks.update(table)
++        # Validate strides and block tables once per step per distinct layout/device.
++        validation_key = (
++            block_size,
++            int(kv_cache.shape[1]),
++            tuple(kv_cache.stride()),
++            kv_cache.device,
++        )
++        validated_keys = getattr(meta, "_validated_cache_keys", None)
++        if validated_keys is None or validation_key not in validated_keys:
++            span = 1
++            for stride, size in sorted(zip(kv_cache.stride(), kv_cache.shape, strict=True)):
++                if size > 1:
++                    if stride < span:
++                        raise ValueError("KV cache strides must not overlap")
++                    span += (size - 1) * stride
++            seen_blocks = set()
++            written_blocks = set()
++            # Validate the whole batch before mutating any shared cache page.
++            # Read-only prefix blocks may be shared across requests (prefix caching),
++            # but blocks written in this step must never alias within or across requests.
++            for i, length in enumerate(lengths):
++                if type(length) is not int or length <= 0 or length >= 2**31:
++                    raise ValueError("sequence length must be a positive int32")
++                if type(starts[i]) is not int or type(starts[i + 1]) is not int:
++                    raise ValueError("query boundaries must be integers")
++                count = starts[i + 1] - starts[i]
++                pages = (length + block_size - 1) // block_size
++                table = tables[i][:pages]
++                if count <= 0 or count > length or len(table) != pages:
++                    raise ValueError("invalid query length or insufficient block table")
++                if any(
++                    type(block) is not int or block < 0 or block >= kv_cache.shape[1]
++                    for block in table
++                ):
++                    raise ValueError("block index outside KV allocation")
++                if len(set(table)) != len(table):
++                    raise ValueError("KV blocks must not alias within or across requests")
++                prefix = length - count
++                first_written_page = prefix // block_size
++                req_readonly = table[:first_written_page]
++                req_written = table[first_written_page:]
++                if written_blocks.intersection(req_readonly) or seen_blocks.intersection(
++                    req_written
++                ):
++                    raise ValueError("KV blocks must not alias within or across requests")
++                seen_blocks.update(table)
++                written_blocks.update(req_written)
++            if validated_keys is None:
++                try:
++                    meta._validated_cache_keys = {validation_key}
++                except AttributeError:
++                    pass
++            else:
++                validated_keys.add(validation_key)
+         from vllm_omni_metal.ops.metal_attention import paged_attention, supports_paged_attention
+ 
+         if supports_paged_attention(q, kv_cache):
+diff --git a/vllm_omni_metal/native/profiler.py b/vllm_omni_metal/native/profiler.py
+new file mode 100644
+index 0000000..c3561b2
+--- /dev/null
++++ b/vllm_omni_metal/native/profiler.py
+@@ -0,0 +1,780 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Generic critical-path profiling and Roofline analysis for native Metal AR workers."""
++
++from __future__ import annotations
++
++import math
++import statistics
++import subprocess
++from dataclasses import asdict, dataclass
++from functools import wraps
++from time import perf_counter
++from typing import Any
++
++# Published nominal Apple Silicon unified-memory bandwidth (GB/s) and FP16/BF16 peak TFLOPS.
++# Callers may override both values explicitly for exact SKU variants (e.g. binned GPU core counts).
++_APPLE_SILICON_SPECS: tuple[tuple[str, float, float], ...] = (
++    ("Apple M4 Ultra", 819.0, 73.6),
++    ("Apple M4 Max", 546.0, 36.8),
++    ("Apple M4 Pro", 273.0, 18.4),
++    ("Apple M4", 120.0, 9.2),
++    ("Apple M3 Ultra", 800.0, 54.0),
++    ("Apple M3 Max", 400.0, 28.4),
++    ("Apple M3 Pro", 150.0, 12.8),
++    ("Apple M3", 100.0, 7.1),
++    ("Apple M2 Ultra", 800.0, 54.4),
++    ("Apple M2 Max", 400.0, 27.2),
++    ("Apple M2 Pro", 200.0, 13.6),
++    ("Apple M2", 100.0, 7.2),
++    ("Apple M1 Ultra", 800.0, 42.0),
++    ("Apple M1 Max", 400.0, 20.8),
++    ("Apple M1 Pro", 200.0, 10.4),
++    ("Apple M1", 68.25, 5.2),
++)
++
++
++@dataclass(frozen=True)
++class HardwareSpec:
++    chip_name: str
++    memory_bytes: int
++    peak_bandwidth_gbps: float
++    peak_fp16_tflops: float
++    source: str = "detected"
++
++    @property
++    def ridge_point_flops_per_byte(self) -> float:
++        return (self.peak_fp16_tflops * 1e12) / (self.peak_bandwidth_gbps * 1e9)
++
++    def to_dict(self) -> dict[str, Any]:
++        data = asdict(self)
++        data["ridge_point_flops_per_byte"] = round(self.ridge_point_flops_per_byte, 3)
++        return data
++
++
++@dataclass(frozen=True)
++class ModelGeometry:
++    total_param_bytes: int
++    linear_weight_bytes: int
++    linear_macs_per_token: int
++    lm_head_weight_bytes: int
++    lm_head_macs_per_seq: int
++    num_layers: int
++    num_heads: int
++    num_kv_heads: int
++    head_dim: int
++    kv_dtype_bytes: int
++
++    def to_dict(self) -> dict[str, Any]:
++        return asdict(self)
++
++    @classmethod
++    def from_dict(cls, data: dict[str, Any]) -> ModelGeometry:
++        return cls(**data)
++
++
++def _sysctl_str(key: str) -> str:
++    try:
++        output = subprocess.check_output(
++            ["sysctl", "-n", key], text=True, stderr=subprocess.DEVNULL
++        )
++        return output.strip()
++    except Exception:
++        return ""
++
++
++def detect_hardware_spec(
++    *,
++    peak_bandwidth_gbps: float | None = None,
++    peak_fp16_tflops: float | None = None,
++) -> HardwareSpec:
++    """Detect Apple Silicon Roofline parameters, with optional explicit overrides."""
++    chip_name = _sysctl_str("machdep.cpu.brand_string") or "Unknown Apple Silicon"
++    mem_str = _sysctl_str("hw.memsize")
++    memory_bytes = int(mem_str) if mem_str.isdigit() else 0
++
++    matched_bw: float | None = None
++    matched_tflops: float | None = None
++    for prefix, bw, tflops in _APPLE_SILICON_SPECS:
++        if prefix.lower() in chip_name.lower():
++            matched_bw = bw
++            matched_tflops = tflops
++            break
++
++    if peak_bandwidth_gbps is not None and peak_bandwidth_gbps <= 0:
++        raise ValueError("peak_bandwidth_gbps must be positive")
++    if peak_fp16_tflops is not None and peak_fp16_tflops <= 0:
++        raise ValueError("peak_fp16_tflops must be positive")
++
++    if peak_bandwidth_gbps is not None or peak_fp16_tflops is not None:
++        source = "override"
++    elif matched_bw is not None:
++        source = "detected"
++    else:
++        source = "fallback"
++
++    return HardwareSpec(
++        chip_name=chip_name,
++        memory_bytes=memory_bytes,
++        peak_bandwidth_gbps=peak_bandwidth_gbps
++        if peak_bandwidth_gbps is not None
++        else (matched_bw or 200.0),
++        peak_fp16_tflops=peak_fp16_tflops
++        if peak_fp16_tflops is not None
++        else (matched_tflops or 10.0),
++        source=source,
++    )
++
++
++def compute_step_roofline(
++    geometry: ModelGeometry,
++    hardware: HardwareSpec,
++    *,
++    seq_lens: list[int],
++    query_lens: list[int],
++    observed_ms: float,
++) -> dict[str, Any]:
++    """Compute exact analytical FLOPs, memory traffic, and Roofline bounds for one step."""
++    if not seq_lens or len(seq_lens) != len(query_lens):
++        raise ValueError("seq_lens and query_lens must be non-empty and match in length")
++    if any(q <= 0 or s <= 0 or q > s for q, s in zip(query_lens, seq_lens, strict=True)):
++        raise ValueError("each step must satisfy 0 < query_len <= seq_len")
++    if observed_ms <= 0 or not math.isfinite(observed_ms):
++        raise ValueError("observed_ms must be a positive finite number")
++
++    batch_size = len(seq_lens)
++    num_tokens = sum(query_lens)
++
++    gemm_flops = (
++        2 * num_tokens * geometry.linear_macs_per_token
++        + 2 * batch_size * geometry.lm_head_macs_per_seq
++    )
++    attn_flops = 0.0
++    for q_len, s_len in zip(query_lens, seq_lens, strict=True):
++        # Causal attention averages (s_len - (q_len - 1) / 2) attended keys per query token.
++        avg_attended = s_len - (q_len - 1) / 2.0
++        attn_flops += (
++            4.0
++            * geometry.num_layers
++            * geometry.num_heads
++            * geometry.head_dim
++            * q_len
++            * avg_attended
++        )
++    total_flops = float(gemm_flops) + attn_flops
++
++    weight_bytes = geometry.linear_weight_bytes + geometry.lm_head_weight_bytes
++    kv_per_token_bytes = (
++        geometry.num_layers
++        * 2
++        * geometry.num_kv_heads
++        * geometry.head_dim
++        * geometry.kv_dtype_bytes
++    )
++    kv_read_bytes = kv_per_token_bytes * sum(seq_lens)
++    kv_write_bytes = kv_per_token_bytes * num_tokens
++    total_bytes = max(1, weight_bytes + kv_read_bytes + kv_write_bytes)
++
++    arithmetic_intensity = total_flops / total_bytes
++    mem_bound_ms = (total_bytes / (hardware.peak_bandwidth_gbps * 1e9)) * 1000.0
++    compute_bound_ms = (total_flops / (hardware.peak_fp16_tflops * 1e12)) * 1000.0
++    roofline_lower_bound_ms = max(mem_bound_ms, compute_bound_ms)
++
++    observed_s = observed_ms / 1000.0
++    achieved_bw_gbps = (total_bytes / observed_s) / 1e9
++    achieved_tflops = (total_flops / observed_s) / 1e12
++    efficiency_pct = (roofline_lower_bound_ms / observed_ms) * 100.0
++    max_fixed_work_speedup = (
++        observed_ms / roofline_lower_bound_ms if roofline_lower_bound_ms > 0 else 0.0
++    )
++
++    regime = (
++        "compute_bound"
++        if arithmetic_intensity >= hardware.ridge_point_flops_per_byte
++        else "memory_bound"
++    )
++    return {
++        "batch_size": batch_size,
++        "num_tokens": num_tokens,
++        "total_flops": total_flops,
++        "gemm_flops": float(gemm_flops),
++        "attention_flops": attn_flops,
++        "weight_bytes": weight_bytes,
++        "kv_read_bytes": kv_read_bytes,
++        "kv_write_bytes": kv_write_bytes,
++        "total_bytes": total_bytes,
++        "arithmetic_intensity_flops_per_byte": round(arithmetic_intensity, 3),
++        "ridge_point_flops_per_byte": round(hardware.ridge_point_flops_per_byte, 3),
++        "regime": regime,
++        "memory_bound_ms": round(mem_bound_ms, 4),
++        "compute_bound_ms": round(compute_bound_ms, 4),
++        "roofline_lower_bound_ms": round(roofline_lower_bound_ms, 4),
++        "observed_ms": round(observed_ms, 4),
++        "achieved_bandwidth_gbps": round(achieved_bw_gbps, 3),
++        "achieved_tflops": round(achieved_tflops, 4),
++        "roofline_efficiency_pct": round(efficiency_pct, 2),
++        "max_fixed_work_speedup": round(max_fixed_work_speedup, 2),
++    }
++
++
++def amdahl_breakdown(total_ms: float, components_ms: dict[str, float]) -> list[dict[str, Any]]:
++    """Compute share and Amdahl's Law maximum speedup ceiling for each component."""
++    if total_ms <= 0 or not math.isfinite(total_ms):
++        raise ValueError("total_ms must be a positive finite number")
++    rows = []
++    for name, value in sorted(components_ms.items(), key=lambda item: item[1], reverse=True):
++        clamped = max(0.0, float(value))
++        share = min(1.0, clamped / total_ms)
++        ceiling = (1.0 / (1.0 - share)) if share < 0.9999 else float("inf")
++        rows.append(
++            {
++                "component": name,
++                "ms": round(clamped, 4),
++                "share_pct": round(share * 100.0, 2),
++                "amdahl_ceiling_speedup": round(ceiling, 2) if math.isfinite(ceiling) else None,
++            }
++        )
++    return rows
++
++
++def summarize_phase_steps(
++    steps: list[dict[str, Any]],
++    geometry: ModelGeometry,
++    hardware: HardwareSpec,
++) -> dict[str, Any]:
++    """Aggregate recorded steps by phase (prefill / decode) with Roofline & Amdahl metrics."""
++    grouped: dict[str, list[dict[str, Any]]] = {}
++    for step in steps:
++        grouped.setdefault(step["phase"], []).append(step)
++
++    summary: dict[str, Any] = {}
++    for phase, items in grouped.items():
++        async_items = [s for s in items if not s.get("sync_ops", False)]
++        sync_items = [s for s in items if s.get("sync_ops", False)]
++        primary = async_items or sync_items
++
++        total_vals = [s["total_step_ms"] for s in primary]
++        median_total_ms = statistics.median(total_vals)
++        mean_total_ms = statistics.fmean(total_vals)
++        median_tokens = statistics.median([s["num_tokens"] for s in primary])
++        tokens_per_sec = (
++            sum(s["num_tokens"] for s in primary) / (sum(total_vals) / 1000.0)
++            if sum(total_vals) > 0
++            else 0.0
++        )
++
++        stage_keys = (
++            "state_update_ms",
++            "input_prep_and_overhead_ms",
++            "forward_host_enqueue_ms",
++            "forward_gpu_drain_ms",
++            "logits_and_sample_ms",
++            "output_and_payload_ms",
++        )
++        stage_medians = {
++            key.removesuffix("_ms"): statistics.median([s[key] for s in primary])
++            for key in stage_keys
++        }
++        forward_total_median = statistics.median([s["forward_total_ms"] for s in primary])
++        host_enqueue_ratio_pct = (
++            (stage_medians["forward_host_enqueue"] / forward_total_median) * 100.0
++            if forward_total_median > 0
++            else 0.0
++        )
++
++        # Pick representative step closest to median total latency for exact Roofline geometry.
++        rep = min(primary, key=lambda s: abs(s["total_step_ms"] - median_total_ms))
++        roofline = compute_step_roofline(
++            geometry,
++            hardware,
++            seq_lens=rep["seq_lens"],
++            query_lens=rep["query_lens"],
++            observed_ms=median_total_ms,
++        )
++
++        op_breakdown: list[dict[str, Any]] = []
++        op_calls: dict[str, int] = {}
++        sync_forward_median_ms: float | None = None
++        if sync_items:
++            categories = sorted({k for s in sync_items for k in s.get("op_breakdown_ms", {})})
++            op_medians = {
++                cat: statistics.median(
++                    [s.get("op_breakdown_ms", {}).get(cat, 0.0) for s in sync_items]
++                )
++                for cat in categories
++            }
++            sync_forward_median_ms = statistics.median([s["forward_total_ms"] for s in sync_items])
++            categorized_sum = sum(op_medians.values())
++            other_ms = max(0.0, sync_forward_median_ms - categorized_sum)
++            op_medians["other_forward_glue"] = other_ms
++            op_breakdown = amdahl_breakdown(max(sync_forward_median_ms, 1e-6), op_medians)
++            op_calls = {
++                cat: int(
++                    statistics.median([s.get("op_call_counts", {}).get(cat, 0) for s in sync_items])
++                )
++                for cat in categories
++            }
++
++        summary[phase] = {
++            "num_async_steps": len(async_items),
++            "num_sync_op_steps": len(sync_items),
++            "median_step_ms": round(median_total_ms, 4),
++            "mean_step_ms": round(mean_total_ms, 4),
++            "min_step_ms": round(min(total_vals), 4),
++            "max_step_ms": round(max(total_vals), 4),
++            "median_tokens_per_step": median_tokens,
++            "throughput_tokens_per_sec": round(tokens_per_sec, 2),
++            "forward_host_enqueue_ratio_pct": round(host_enqueue_ratio_pct, 2),
++            "stage_amdahl_breakdown": amdahl_breakdown(median_total_ms, stage_medians),
++            "roofline": roofline,
++            "sync_forward_median_ms": (
++                round(sync_forward_median_ms, 4) if sync_forward_median_ms is not None else None
++            ),
++            "operator_amdahl_breakdown": op_breakdown,
++            "operator_call_counts": op_calls,
++        }
++    return summary
++
++
++def recommend_bottleneck_actions(phase_summary: dict[str, Any]) -> list[str]:
++    """Generate concrete, data-driven next engineering actions from measured numbers."""
++    actions: list[str] = []
++    decode = phase_summary.get("decode")
++    if decode:
++        roof = decode["roofline"]
++        eff = roof["roofline_efficiency_pct"]
++        host_ratio = decode["forward_host_enqueue_ratio_pct"]
++        stages = {row["component"]: row["share_pct"] for row in decode["stage_amdahl_breakdown"]}
++
++        if roof["regime"] == "memory_bound":
++            if eff < 30.0 and host_ratio > 60.0:
++                actions.append(
++                    f"Decode 处于 memory-bound 且 Roofline 利用率仅 {eff:.1f}%、"
++                    f"CPU host enqueue 占比 {host_ratio:.1f}%：当前受 Python/PyTorch/MPS 逐算子派发"
++                    "（Host-Launch-Bound）严重拖累，优先减少每步派发与同步开销（图编译/批编码、合并小算子）。"
++                )
++            elif eff < 50.0:
++                actions.append(
++                    f"Decode 处于 memory-bound，Roofline 带宽利用率 {eff:.1f}%（最高物理可挖 "
++                    f"{roof['max_fixed_work_speedup']:.1f}x）：优先消除非计算阶段开销并压缩权重访存。"
++                )
++            else:
++                actions.append(
++                    f"Decode 已接近内存带宽屋顶线（利用率 {eff:.1f}%）：纯算子微调空间仅剩 "
++                    f"{roof['max_fixed_work_speedup']:.2f}x，必须通过 W4A16/W8A16 原生量化、"
++                    "Speculative Decoding 或增大 batch（Continuous Batching）突破物理带宽墙。"
++                )
++        if stages.get("logits_and_sample", 0.0) >= 15.0:
++            actions.append(
++                f"Decode 中 logits_and_sample 占总耗时 {stages['logits_and_sample']:.1f}%："
++                "检查采样期 CPU/MPS 往返同步（如 metadata 张量构造与 .cpu().tolist()）。"
++            )
++        if stages.get("output_and_payload", 0.0) >= 15.0:
++            actions.append(
++                f"Decode 中 output_and_payload 占总耗时 {stages['output_and_payload']:.1f}%："
++                "检查每步 hidden_states.cpu() 拷贝、_validate_payload 与 SHM 封装是否可按需关闭或异步化。"
++            )
++
++    prefill = phase_summary.get("prefill")
++    if prefill:
++        roof = prefill["roofline"]
++        actions.append(
++            f"Prefill（中位 {prefill['median_step_ms']:.2f} ms，{prefill['throughput_tokens_per_sec']:.1f} tok/s，"
++            f"算术强度 {roof['arithmetic_intensity_flops_per_byte']:.1f} FLOPs/B，{roof['regime']}）："
++            "对共享长条件前缀的工作负载，解锁 Prefix Caching 可直接跳过重复 Prefill。"
++        )
++    return actions
++
++
++def _classify_module_name(cls_name: str) -> str | None:
++    lower = cls_name.lower()
++    if "lmhead" in lower or "linear" in lower:
++        return "linear_gemm"
++    if "attention" in lower:
++        return "attention"
++    if "norm" in lower:
++        return "normalization"
++    if any(token in lower for token in ("silu", "gelu", "relu", "swiglu", "act")):
++        return "activation"
++    if "rotary" in lower or "rope" in lower:
++        return "rotary"
++    if "embed" in lower:
++        return "embedding"
++    return None
++
++
++def _iter_primitive_modules(root) -> list[tuple[str, Any, str]]:
++    """Return non-overlapping primitive modules and their operator category."""
++    results: list[tuple[str, Any, str]] = []
++
++    def visit(prefix: str, module) -> bool:
++        children = list(module.named_children())
++        child_matched = False
++        for child_name, child in children:
++            full_name = f"{prefix}.{child_name}" if prefix else child_name
++            if visit(full_name, child):
++                child_matched = True
++        if child_matched:
++            return True
++        category = _classify_module_name(type(module).__name__)
++        if category is not None:
++            results.append((prefix, module, category))
++            return True
++        return False
++
++    visit("", root)
++    return results
++
++
++def inspect_model_geometry(model, vllm_config=None) -> ModelGeometry:
++    """Generically extract parameter bytes, linear MACs, and attention KV geometry."""
++    import torch
++
++    total_param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
++    linear_weight_bytes = 0
++    linear_macs_per_token = 0
++    lm_head_weight_bytes = 0
++    lm_head_macs_per_seq = 0
++    attn_layers = 0
++    num_heads = 0
++    num_kv_heads = 0
++    head_dim = 0
++    kv_dtype_bytes = 2
++
++    for name, module, category in _iter_primitive_modules(model):
++        if category == "linear_gemm":
++            weight = getattr(module, "weight", None)
++            if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
++                continue
++            out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
++            bias = getattr(module, "bias", None)
++            bias_bytes = bias.numel() * bias.element_size() if isinstance(bias, torch.Tensor) else 0
++            w_bytes = weight.numel() * weight.element_size() + bias_bytes
++            is_lm_head = "lmhead" in type(module).__name__.lower() or name.endswith("lm_head")
++            if is_lm_head:
++                lm_head_weight_bytes += w_bytes
++                lm_head_macs_per_seq += in_features * out_features
++            else:
++                linear_weight_bytes += w_bytes
++                linear_macs_per_token += in_features * out_features
++        elif category == "attention":
++            attn_layers += 1
++            if num_heads == 0:
++                num_heads = int(getattr(module, "num_heads", 0) or 0)
++                num_kv_heads = int(getattr(module, "num_kv_heads", 0) or num_heads)
++                head_dim = int(
++                    getattr(module, "head_size", 0) or getattr(module, "head_dim", 0) or 0
++                )
++                kv_cache = getattr(module, "kv_cache", None)
++                if isinstance(kv_cache, torch.Tensor):
++                    kv_dtype_bytes = kv_cache.element_size()
++
++    if vllm_config is not None:
++        static_ctx = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
++        if attn_layers == 0 and static_ctx:
++            attn_layers = len(static_ctx)
++        for layer in static_ctx.values():
++            if num_heads == 0:
++                num_heads = int(getattr(layer, "num_heads", 0) or 0)
++                num_kv_heads = int(getattr(layer, "num_kv_heads", 0) or num_heads)
++                head_dim = int(getattr(layer, "head_size", 0) or 0)
++            kv_cache = getattr(layer, "kv_cache", None)
++            if isinstance(kv_cache, torch.Tensor):
++                kv_dtype_bytes = kv_cache.element_size()
++                break
++        if num_heads == 0:
++            hf_cfg = getattr(vllm_config.model_config, "hf_text_config", None) or getattr(
++                vllm_config.model_config, "hf_config", None
++            )
++            if hf_cfg is not None:
++                attn_layers = attn_layers or int(getattr(hf_cfg, "num_hidden_layers", 0) or 0)
++                num_heads = int(getattr(hf_cfg, "num_attention_heads", 0) or 0)
++                num_kv_heads = int(getattr(hf_cfg, "num_key_value_heads", num_heads) or num_heads)
++                head_dim = int(
++                    getattr(hf_cfg, "head_dim", 0)
++                    or (int(getattr(hf_cfg, "hidden_size", 0) or 0) // max(1, num_heads))
++                )
++        dtype = getattr(vllm_config.model_config, "dtype", None)
++        if isinstance(dtype, torch.dtype):
++            kv_dtype_bytes = torch.empty((), dtype=dtype).element_size()
++
++    return ModelGeometry(
++        total_param_bytes=total_param_bytes,
++        linear_weight_bytes=linear_weight_bytes,
++        linear_macs_per_token=linear_macs_per_token,
++        lm_head_weight_bytes=lm_head_weight_bytes,
++        lm_head_macs_per_seq=lm_head_macs_per_seq,
++        num_layers=attn_layers,
++        num_heads=num_heads,
++        num_kv_heads=num_kv_heads,
++        head_dim=head_dim,
++        kv_dtype_bytes=kv_dtype_bytes,
++    )
++
++
++def _sync_device(device) -> None:
++    import torch
++
++    if getattr(device, "type", None) == "mps" and torch.backends.mps.is_available():
++        torch.mps.synchronize()
++
++
++class NativeStepProfiler:
++    """Reversible step-level and operator-level profiler for MetalNativeModelRunner."""
++
++    def __init__(self, runner, *, sync_ops: bool = False):
++        self.runner = runner
++        self.sync_ops = bool(sync_ops)
++        self.steps: list[dict[str, Any]] = []
++        self._attached = False
++        self._handles: list[Any] = []
++        self._orig_execute = None
++        self._orig_update_states = None
++        self._orig_model_forward = None
++        self._orig_compute_logits = None
++        self._orig_sampler_forward = None
++        self._orig_output = None
++        self._current_step: dict[str, Any] | None = None
++        self._op_starts: dict[int, float] = {}
++        self.geometry = inspect_model_geometry(runner.model, runner.vllm_config)
++
++    def attach(self) -> NativeStepProfiler:
++        if self._attached:
++            return self
++        runner = self.runner
++        model = runner.model
++
++        self._orig_execute = runner._execute_model_step
++        self._orig_update_states = runner._update_states
++        self._orig_model_forward = model.forward
++        self._orig_compute_logits = getattr(model, "compute_logits", None)
++        self._orig_sampler_forward = getattr(runner.sampler, "forward", None)
++        self._orig_output = runner._output
++
++        def wrapped_update_states(scheduler_output):
++            step = self._current_step
++            if step is None:
++                return self._orig_update_states(scheduler_output)
++            t0 = perf_counter()
++            try:
++                return self._orig_update_states(scheduler_output)
++            finally:
++                step["state_update_ms"] += (perf_counter() - t0) * 1000.0
++
++        @wraps(self._orig_model_forward)
++        def wrapped_model_forward(*args, **kwargs):
++            step = self._current_step
++            if step is None:
++                return self._orig_model_forward(*args, **kwargs)
++            t0 = perf_counter()
++            out = self._orig_model_forward(*args, **kwargs)
++            t1 = perf_counter()
++            _sync_device(runner.device)
++            t2 = perf_counter()
++            step["forward_host_enqueue_ms"] += (t1 - t0) * 1000.0
++            step["forward_gpu_drain_ms"] += (t2 - t1) * 1000.0
++            step["forward_total_ms"] += (t2 - t0) * 1000.0
++            return out
++
++        if self._orig_compute_logits is not None:
++
++            @wraps(self._orig_compute_logits)
++            def wrapped_compute_logits(*args, **kwargs):
++                step = self._current_step
++                if step is None:
++                    return self._orig_compute_logits(*args, **kwargs)
++                t0 = perf_counter()
++                try:
++                    return self._orig_compute_logits(*args, **kwargs)
++                finally:
++                    _sync_device(runner.device)
++                    step["logits_and_sample_ms"] += (perf_counter() - t0) * 1000.0
++
++        if self._orig_sampler_forward is not None:
++
++            @wraps(self._orig_sampler_forward)
++            def wrapped_sampler_forward(*args, **kwargs):
++                step = self._current_step
++                if step is None:
++                    return self._orig_sampler_forward(*args, **kwargs)
++                t0 = perf_counter()
++                try:
++                    return self._orig_sampler_forward(*args, **kwargs)
++                finally:
++                    _sync_device(runner.device)
++                    step["logits_and_sample_ms"] += (perf_counter() - t0) * 1000.0
++
++        def wrapped_output(*args, **kwargs):
++            step = self._current_step
++            if step is None:
++                return self._orig_output(*args, **kwargs)
++            t0 = perf_counter()
++            try:
++                return self._orig_output(*args, **kwargs)
++            finally:
++                step["output_and_payload_ms"] += (perf_counter() - t0) * 1000.0
++
++        def wrapped_execute(scheduler_output):
++            ids = [rid for rid, count in scheduler_output.num_scheduled_tokens.items() if count > 0]
++            if not ids:
++                return self._orig_execute(scheduler_output)
++            _sync_device(runner.device)
++            step: dict[str, Any] = {
++                "step_index": len(self.steps),
++                "sync_ops": self.sync_ops,
++                "state_update_ms": 0.0,
++                "forward_host_enqueue_ms": 0.0,
++                "forward_gpu_drain_ms": 0.0,
++                "forward_total_ms": 0.0,
++                "logits_and_sample_ms": 0.0,
++                "output_and_payload_ms": 0.0,
++                "op_breakdown_ms": {},
++                "op_call_counts": {},
++            }
++            self._current_step = step
++            self._op_starts.clear()
++            t0 = perf_counter()
++            try:
++                result = self._orig_execute(scheduler_output)
++            finally:
++                _sync_device(runner.device)
++                total_ms = (perf_counter() - t0) * 1000.0
++                self._current_step = None
++            query_lens = [int(scheduler_output.num_scheduled_tokens[rid]) for rid in ids]
++            seq_lens = []
++            for rid, q_len in zip(ids, query_lens, strict=True):
++                state = runner.requests.get(rid)
++                computed = state.num_computed_tokens if state is not None else 0
++                seq_lens.append(computed + q_len)
++            if all(q == 1 and s > 1 for q, s in zip(query_lens, seq_lens, strict=True)):
++                phase = "decode"
++            elif all(q == s for q, s in zip(query_lens, seq_lens, strict=True)):
++                phase = "prefill"
++            else:
++                phase = "mixed"
++            accounted = (
++                step["state_update_ms"]
++                + step["forward_total_ms"]
++                + step["logits_and_sample_ms"]
++                + step["output_and_payload_ms"]
++            )
++            step["phase"] = phase
++            step["batch_size"] = len(ids)
++            step["num_tokens"] = sum(query_lens)
++            step["query_lens"] = query_lens
++            step["seq_lens"] = seq_lens
++            step["total_step_ms"] = total_ms
++            step["input_prep_and_overhead_ms"] = max(0.0, total_ms - accounted)
++            self.steps.append(step)
++            return result
++
++        runner._execute_model_step = wrapped_execute
++        runner._update_states = wrapped_update_states
++        model.forward = wrapped_model_forward
++        if self._orig_compute_logits is not None:
++            model.compute_logits = wrapped_compute_logits
++        if self._orig_sampler_forward is not None:
++            runner.sampler.forward = wrapped_sampler_forward
++        runner._output = wrapped_output
++
++        self._install_op_hooks()
++        self._attached = True
++        return self
++
++    def _install_op_hooks(self) -> None:
++        self._remove_op_hooks()
++        if not self.sync_ops:
++            return
++        device = self.runner.device
++        for _, module, category in _iter_primitive_modules(self.runner.model):
++            mod_id = id(module)
++
++            def pre_hook(_mod, _inputs, *, _mod_id=mod_id):
++                if self._current_step is None:
++                    return
++                _sync_device(device)
++                self._op_starts[_mod_id] = perf_counter()
++
++            def post_hook(_mod, _inputs, _output, *, _mod_id=mod_id, _cat=category):
++                step = self._current_step
++                if step is None:
++                    return
++                start = self._op_starts.pop(_mod_id, None)
++                if start is None:
++                    return
++                _sync_device(device)
++                elapsed_ms = (perf_counter() - start) * 1000.0
++                step["op_breakdown_ms"][_cat] = step["op_breakdown_ms"].get(_cat, 0.0) + elapsed_ms
++                step["op_call_counts"][_cat] = step["op_call_counts"].get(_cat, 0) + 1
++
++            self._handles.append(module.register_forward_pre_hook(pre_hook))
++            self._handles.append(module.register_forward_hook(post_hook))
++
++    def _remove_op_hooks(self) -> None:
++        for handle in self._handles:
++            handle.remove()
++        self._handles.clear()
++        self._op_starts.clear()
++
++    def set_sync_ops(self, enabled: bool) -> None:
++        self.sync_ops = bool(enabled)
++        if self._attached:
++            self._install_op_hooks()
++
++    def reset(self) -> None:
++        self.steps.clear()
++
++    def snapshot(self) -> dict[str, Any]:
++        return {
++            "geometry": self.geometry.to_dict(),
++            "steps": list(self.steps),
++        }
++
++    def detach(self) -> None:
++        if not self._attached:
++            return
++        self._remove_op_hooks()
++        runner = self.runner
++        runner._execute_model_step = self._orig_execute
++        runner._update_states = self._orig_update_states
++        runner.model.forward = self._orig_model_forward
++        if self._orig_compute_logits is not None:
++            runner.model.compute_logits = self._orig_compute_logits
++        if self._orig_sampler_forward is not None:
++            runner.sampler.forward = self._orig_sampler_forward
++        runner._output = self._orig_output
++        self._attached = False
++
++
++class NativeProfilerWorkerExtension:
++    """Worker extension mixin exposing NativeStepProfiler over collective_rpc."""
++
++    def profiler_attach(self, sync_ops: bool = False) -> dict[str, Any]:
++        profiler = getattr(self, "_native_step_profiler", None)
++        if profiler is not None:
++            profiler.detach()
++        profiler = NativeStepProfiler(self.model_runner, sync_ops=sync_ops).attach()
++        self._native_step_profiler = profiler
++        return profiler.geometry.to_dict()
++
++    def profiler_set_sync_ops(self, sync_ops: bool) -> None:
++        profiler = getattr(self, "_native_step_profiler", None)
++        if profiler is None:
++            raise RuntimeError("profiler is not attached")
++        profiler.set_sync_ops(sync_ops)
++
++    def profiler_reset(self) -> None:
++        profiler = getattr(self, "_native_step_profiler", None)
++        if profiler is not None:
++            profiler.reset()
++
++    def profiler_snapshot(self) -> dict[str, Any]:
++        profiler = getattr(self, "_native_step_profiler", None)
++        if profiler is None:
++            raise RuntimeError("profiler is not attached")
++        return profiler.snapshot()
++
++    def profiler_detach(self) -> None:
++        profiler = getattr(self, "_native_step_profiler", None)
++        if profiler is not None:
++            profiler.detach()
++            self._native_step_profiler = None
 diff --git a/vllm_omni_metal/native/runner.py b/vllm_omni_metal/native/runner.py
-index 92864d1..578f34e 100644
+index 92864d1..ef48eea 100644
 --- a/vllm_omni_metal/native/runner.py
 +++ b/vllm_omni_metal/native/runner.py
-@@ -25,8 +25,10 @@ from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
+@@ -25,8 +25,15 @@ from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
  from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
  from vllm_omni.worker_v2.warmup import is_warmup_request
  
 +from vllm_omni_metal.execution.autorelease import autorelease_pool
  from vllm_omni_metal.native.attention import MetalAttentionMetadata
  from vllm_omni_metal.native.compat import adapt_mps_capture_queries
++from vllm_omni_metal.native.spec_decode import (
++    NgramDraftProposer,
++    verify_draft_tokens_greedy,
++    verify_draft_tokens_stochastic,
++)
 +from vllm_omni_metal.platform import MetalOmniPlatform
  from vllm_omni_metal.quantization.runtime import configure_model_quantization
  
  
-@@ -285,6 +287,8 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+@@ -74,6 +81,54 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+             self.init_omni_connectors(self.model_config)
+         self.sampler = Sampler()
+         self.is_generation = getattr(self.model_config, "worker_type", None) == "generation"
++        self._forward_sig_cache = None
++        self._sample_sig_cache = None
++        self._greedy_sampling_cache = {}
++        self._logitsprocs = LogitsProcessors()
++        self._has_aot_quantized_layers = False
++        self._pending_draft_token_ids = None
++        spec_cfg = getattr(self.vllm_config, "speculative_config", None)
++        self._spec_proposer = (
++            NgramDraftProposer(
++                num_speculative_tokens=int(spec_cfg.num_speculative_tokens),
++                prompt_lookup_max=int(getattr(spec_cfg, "prompt_lookup_max", None) or 4),
++                prompt_lookup_min=int(getattr(spec_cfg, "prompt_lookup_min", None) or 1),
++            )
++            if spec_cfg is not None and getattr(spec_cfg, "method", None) == "ngram"
++            else None
++        )
++
++    def take_draft_token_ids(self):
++        drafts = self._pending_draft_token_ids
++        self._pending_draft_token_ids = None
++        return drafts
++
++    def _has_stateful_model_hooks(self):
++        model = self.model
++        if self.is_generation:
++            return True
++        if model is None:
++            return False
++        return bool(
++            callable(getattr(model, "preprocess", None))
++            or callable(getattr(model, "preprocess_batch", None))
++            or callable(getattr(model, "prepare_runner_inputs", None))
++            or (
++                callable(getattr(model, "postprocess", None))
++                and getattr(model, "has_postprocess", True)
++            )
++        )
++
++    def _forward_signature_info(self):
++        forward = self.model.forward
++        cached = self._forward_sig_cache
++        if cached is not None and cached[0] == forward:
++            return cached[1], cached[2]
++        sig = inspect.signature(forward)
++        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
++        param_names = frozenset(sig.parameters)
++        self._forward_sig_cache = (forward, has_var_kw, param_names)
++        return has_var_kw, param_names
+ 
+     def set_omni_connector_output_sink(self, sink):
+         if self._omni_data_plane is not None:
+@@ -149,7 +204,20 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+             raise RuntimeError("native model weights were not loaded onto the target device")
+         if self.device.type == "mps":
+             adapt_mps_capture_queries(self.model)
++        if self.vllm_config.cache_config.enable_prefix_caching and self._has_stateful_model_hooks():
++            raise NotImplementedError(
++                "native Metal model-state prefix caching is not yet implemented"
++            )
++        if self._spec_proposer is not None and (
++            self._has_stateful_model_hooks() or getattr(self.model, "prefer_model_sampler", False)
++        ):
++            raise NotImplementedError(
++                "native Metal speculative decoding is unsupported for stateful Omni models"
++            )
+         configure_model_quantization(self.model, self.vllm_config, runtime="torch")
++        self._has_aot_quantized_layers = any(
++            getattr(m, "_aot_backend", False) for m in self.model.modules()
++        )
+ 
+     def _output(
+         self,
+@@ -244,6 +312,10 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+                 deserialize_additional_information(getattr(data, "additional_information", None))
+                 or {}
+             )
++            if data.num_computed_tokens > 0 and (self._has_stateful_model_hooks() or info):
++                raise NotImplementedError(
++                    "native Metal model-state prefix caching is not yet implemented"
++                )
+             self.model_intermediate_buffer[data.req_id] = info
+             state.additional_information_cpu = info
+         cached = scheduler_output.scheduled_cached_reqs
+@@ -285,6 +357,8 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
                  if rid in self.requests:
                      self.model_intermediate_buffer[rid] = payload
                      self.requests[rid].additional_information_cpu = payload
@@ -134,7 +2371,62 @@ index 92864d1..578f34e 100644
  
      def _sampling_metadata(self, ids, vocab_size):
          params = [self.requests[rid].sampling_params for rid in ids]
-@@ -362,6 +366,10 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+@@ -319,9 +393,44 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+                         raise ValueError("allowed token outside model vocabulary")
+                     allowed[i].fill_(True)
+                     allowed[i, p.allowed_token_ids] = False
++        all_greedy = all(p.temperature == 0 for p in params)
++        if (
++            all_greedy
++            and no_penalties
++            and allowed is None
++            and not any(p.bad_words_token_ids for p in params)
++            and all(self.requests[rid].generator is None for rid in ids)
++        ):
++            cache_key = (len(ids), vocab_size, self.device)
++            cached = self._greedy_sampling_cache.get(cache_key)
++            if cached is None:
++                zeros = torch.zeros(len(ids), dtype=torch.float32, device=self.device)
++                ones = torch.ones(len(ids), dtype=torch.float32, device=self.device)
++                top_k = torch.full((len(ids),), vocab_size, dtype=torch.int32, device=self.device)
++                cached = (zeros, ones, top_k)
++                self._greedy_sampling_cache[cache_key] = cached
++            zeros, ones, top_k = cached
++            return SamplingMetadata(
++                temperature=zeros,
++                all_greedy=True,
++                all_random=False,
++                top_p=ones,
++                top_k=top_k,
++                generators={},
++                max_num_logprobs=None,
++                no_penalties=True,
++                prompt_token_ids=None,
++                frequency_penalties=zeros,
++                presence_penalties=zeros,
++                repetition_penalties=ones,
++                output_token_ids=histories,
++                allowed_token_ids_mask=None,
++                bad_words_token_ids={},
++                logitsprocs=self._logitsprocs,
++            )
+         return SamplingMetadata(
+             temperature=tensor([p.temperature for p in params]),
+-            all_greedy=all(p.temperature == 0 for p in params),
++            all_greedy=all_greedy,
+             all_random=all(p.temperature > 0 for p in params),
+             top_p=tensor([p.top_p for p in params]),
+             top_k=torch.tensor(
+@@ -345,7 +454,7 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+             bad_words_token_ids={
+                 i: p.bad_words_token_ids for i, p in enumerate(params) if p.bad_words_token_ids
+             },
+-            logitsprocs=LogitsProcessors(),
++            logitsprocs=self._logitsprocs,
+         )
+ 
+     @staticmethod
+@@ -362,6 +471,10 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
  
      @torch.inference_mode()
      def execute_model(self, scheduler_output):
@@ -145,11 +2437,540 @@ index 92864d1..578f34e 100644
          self._update_states(scheduler_output)
          ids = [rid for rid, count in scheduler_output.num_scheduled_tokens.items() if count > 0]
          if not ids:
+@@ -370,25 +483,46 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+         self.input_batch.req_id_to_index = {rid: i for i, rid in enumerate(ids)}
+         tokens, positions, starts, lengths = [], [], [0], []
+         token_ranges = {}
++        scheduled_spec = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
+         for rid in ids:
+             state = self.requests[rid]
+             count = scheduler_output.num_scheduled_tokens[rid]
+             begin = state.num_computed_tokens
++            spec_tokens = list(scheduled_spec.get(rid) or ())
++            normal_count = count - len(spec_tokens)
++            if normal_count <= 0:
++                raise RuntimeError("scheduled speculative tokens exceed scheduled token count")
+             history = state.prompt_token_ids + state.output_token_ids
+-            segment = history[begin : begin + count]
+-            if len(segment) != count:
+-                if self.is_generation and not history and begin == 0 and count == 1:
++            segment = history[begin : begin + normal_count]
++            if len(segment) != normal_count:
++                if self.is_generation and not history and begin == 0 and normal_count == 1:
+                     segment = [0]
+                 else:
+                     raise RuntimeError("scheduler scheduled tokens missing from request state")
++            if spec_tokens:
++                segment = segment + spec_tokens
+             tokens.extend(segment)
+             positions.extend(range(begin, begin + count))
+             starts.append(len(tokens))
+             lengths.append(begin + count)
+             token_ranges[rid] = (begin, begin + count)
+-        input_ids = torch.tensor(tokens, dtype=torch.long, device=self.device)
+-        position_ids = torch.tensor(positions, dtype=torch.long, device=self.device)
+-        query_starts = torch.tensor(starts, dtype=torch.int32, device=self.device)
++        packed_inputs = torch.tensor([tokens, positions], dtype=torch.long, device=self.device)
++        input_ids = packed_inputs[0]
++        position_ids = packed_inputs[1]
++        has_var_kw, forward_params = self._forward_signature_info()
++        make_output = getattr(self.model, "make_omni_output", None)
++        use_decode_metadata = bool(getattr(self.model, "supports_omni_decode_step_metadata", False))
++        need_query_starts = (
++            use_decode_metadata
++            or callable(make_output)
++            or has_var_kw
++            or "omni_query_start_loc" in forward_params
++        )
++        query_starts = (
++            torch.tensor(starts, dtype=torch.int32, device=self.device)
++            if need_query_starts
++            else None
++        )
+         preprocess_batch = getattr(self.model, "preprocess_batch", None)
+         if callable(preprocess_batch):
+             with set_current_vllm_config(self.vllm_config):
+@@ -476,7 +610,6 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+         )
+         update = getattr(self.model, "update_decode_step_metadata", None)
+         finish_decode = getattr(self.model, "finish_decode_step_forward", None)
+-        use_decode_metadata = bool(getattr(self.model, "supports_omni_decode_step_metadata", False))
+         if use_decode_metadata and callable(update):
+             update(
+                 input_ids=input_ids,
+@@ -484,26 +617,33 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+                 omni_query_start_loc=query_starts,
+                 req_ids=ids,
+             )
+-        context = {
+-            name: MetalAttentionMetadata(
+-                starts, lengths, [self.requests[rid].block_ids[group] for rid in ids]
+-            )
+-            for name, group in self.kv_group_ids.items()
+-        }
++        group_metadata = {}
++        context = {}
++        for name, group in self.kv_group_ids.items():
++            meta = group_metadata.get(group)
++            if meta is None:
++                meta = MetalAttentionMetadata(
++                    starts, lengths, [self.requests[rid].block_ids[group] for rid in ids]
++                )
++                group_metadata[group] = meta
++            context[name] = meta
+         with (
+             set_current_vllm_config(self.vllm_config),
+             set_forward_context(context, self.vllm_config, num_tokens=len(tokens)),
+         ):
+-            signature = inspect.signature(self.model.forward)
+-            forward_kwargs = kwargs
+-            if not any(
+-                p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values()
+-            ):
+-                forward_kwargs = {
+-                    key: value for key, value in kwargs.items() if key in signature.parameters
+-                }
++            forward_kwargs = (
++                kwargs
++                if has_var_kw
++                else {key: value for key, value in kwargs.items() if key in forward_params}
++            )
+             try:
+-                output = self.model(**forward_kwargs)
++                if self._has_aot_quantized_layers:
++                    from vllm_omni_metal.ops.aot_kernels import step_quantized_finite_scope
++
++                    with step_quantized_finite_scope(self.device):
++                        output = self.model(**forward_kwargs)
++                else:
++                    output = self.model(**forward_kwargs)
+             finally:
+                 if use_decode_metadata and callable(finish_decode):
+                     finish_decode()
+@@ -511,7 +651,6 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+                 hidden = output.text_hidden_states
+             else:
+                 hidden = output
+-            make_output = getattr(self.model, "make_omni_output", None)
+             if callable(make_output) and (
+                 not self.is_generation or not isinstance(output, OmniOutput)
+             ):
+@@ -519,61 +658,139 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+                 output = make_output(output, **kwargs)
+             sampled = [[] for _ in ids]
+             if not self.is_generation:
+-                sample_hidden = hidden[
+-                    torch.tensor([end - 1 for end in starts[1:]], device=self.device)
+-                ]
+-                logits = self.model.compute_logits(sample_hidden)
+-                metadata = self._sampling_metadata(ids, logits.shape[-1])
+-                for i, rid in enumerate(ids):
+-                    state = self.requests[rid]
+-                    params = state.sampling_params
+-                    if params.logit_bias:
+-                        for token, bias in params.logit_bias.items():
+-                            if token < 0 or token >= logits.shape[-1]:
+-                                raise ValueError("logit bias token outside model vocabulary")
+-                            logits[i, token] += bias
+-                    if len(state.output_token_ids) < params.min_tokens:
+-                        stops = [
+-                            token
+-                            for token in params.all_stop_token_ids
+-                            if 0 <= token < logits.shape[-1]
++                has_spec_verify = any(scheduled_spec.get(rid) for rid in ids)
++                if has_spec_verify:
++                    sampled = []
++                    for i, rid in enumerate(ids):
++                        state = self.requests[rid]
++                        params = state.sampling_params
++                        spec_tokens = list(scheduled_spec.get(rid) or ())
++                        end = starts[i + 1]
++                        if spec_tokens:
++                            k = len(spec_tokens)
++                            req_logits = self.model.compute_logits(hidden[end - k - 1 : end])
++                            if params.logit_bias:
++                                for token, bias in params.logit_bias.items():
++                                    if token < 0 or token >= req_logits.shape[-1]:
++                                        raise ValueError(
++                                            "logit bias token outside model vocabulary"
++                                        )
++                                    req_logits[:, token] += bias
++                            if len(state.output_token_ids) < params.min_tokens:
++                                stops = [
++                                    token
++                                    for token in params.all_stop_token_ids
++                                    if 0 <= token < req_logits.shape[-1]
++                                ]
++                                for step_idx in range(k + 1):
++                                    if len(state.output_token_ids) + step_idx < params.min_tokens:
++                                        req_logits[step_idx, stops] = float("-inf")
++                            if params.temperature == 0:
++                                accepted = verify_draft_tokens_greedy(req_logits, spec_tokens)
++                            else:
++                                accepted = verify_draft_tokens_stochastic(
++                                    req_logits,
++                                    spec_tokens,
++                                    temperature=params.temperature,
++                                    top_p=params.top_p,
++                                    top_k=params.top_k,
++                                    generator=state.generator,
++                                )
++                            sampled.append(accepted)
++                        else:
++                            req_logits = self.model.compute_logits(hidden[end - 1 : end])
++                            req_meta = self._sampling_metadata([rid], req_logits.shape[-1])
++                            req_sample = self.sampler(req_logits, req_meta)
++                            sampled.append(req_sample.sampled_token_ids[0].cpu().tolist())
++                    for rid, row in zip(ids, sampled, strict=True):
++                        self.requests[rid].output_token_ids.extend(row)
++                else:
++                    if len(ids) == 1:
++                        sample_hidden = hidden[-1:]
++                    elif starts[-1] == len(ids):
++                        sample_hidden = hidden
++                    else:
++                        sample_hidden = hidden[
++                            torch.tensor([end - 1 for end in starts[1:]], device=self.device)
+                         ]
+-                        logits[i, stops] = float("-inf")
+-                self.input_batch.sampling_metadata = metadata
+-                if getattr(self.model, "prefer_model_sampler", False):
+-                    model_sample = self.model.sample
+-                    if "sample_text" in inspect.signature(model_sample).parameters:
+-                        sample_method = model_sample
+-
+-                        def sample_with_text(logits, sampling_metadata, **kwargs):
+-                            kwargs["sample_text"] = lambda text_logits: self.sampler(
+-                                text_logits, sampling_metadata
+-                            ).sampled_token_ids
+-                            return sample_method(logits, sampling_metadata, **kwargs)
+-
+-                        model_sample = sample_with_text
+-                    sample = call_model_sampler(
+-                        self.model,
+-                        model_sample,
+-                        logits,
+-                        metadata,
+-                        input_batch=self.input_batch,
+-                        requests=self.requests,
+-                    )
+-                    if isinstance(sample, torch.Tensor):
+-                        from vllm.v1.outputs import SamplerOutput
+-
+-                        if sample.ndim == 1:
+-                            sample = sample.unsqueeze(-1)
+-                        sample = SamplerOutput(
+-                            sampled_token_ids=sample,
+-                            logprobs_tensors=None,
++                    logits = self.model.compute_logits(sample_hidden)
++                    metadata = self._sampling_metadata(ids, logits.shape[-1])
++                    for i, rid in enumerate(ids):
++                        state = self.requests[rid]
++                        params = state.sampling_params
++                        if params.logit_bias:
++                            for token, bias in params.logit_bias.items():
++                                if token < 0 or token >= logits.shape[-1]:
++                                    raise ValueError("logit bias token outside model vocabulary")
++                                logits[i, token] += bias
++                        if len(state.output_token_ids) < params.min_tokens:
++                            stops = [
++                                token
++                                for token in params.all_stop_token_ids
++                                if 0 <= token < logits.shape[-1]
++                            ]
++                            logits[i, stops] = float("-inf")
++                    self.input_batch.sampling_metadata = metadata
++                    if getattr(self.model, "prefer_model_sampler", False):
++                        model_sample = self.model.sample
++                        sample_cached = self._sample_sig_cache
++                        if sample_cached is not None and sample_cached[0] == model_sample:
++                            has_sample_text = sample_cached[1]
++                        else:
++                            has_sample_text = (
++                                "sample_text" in inspect.signature(model_sample).parameters
++                            )
++                            self._sample_sig_cache = (model_sample, has_sample_text)
++                        if has_sample_text:
++                            sample_method = model_sample
++
++                            def sample_with_text(logits, sampling_metadata, **kwargs):
++                                kwargs["sample_text"] = lambda text_logits: self.sampler(
++                                    text_logits, sampling_metadata
++                                ).sampled_token_ids
++                                return sample_method(logits, sampling_metadata, **kwargs)
++
++                            model_sample = sample_with_text
++                        sample = call_model_sampler(
++                            self.model,
++                            model_sample,
++                            logits,
++                            metadata,
++                            input_batch=self.input_batch,
++                            requests=self.requests,
+                         )
+-                else:
+-                    sample = self.sampler(logits, metadata)
+-                sampled = sample.sampled_token_ids.cpu().tolist()
+-                for rid, row in zip(ids, sampled, strict=True):
+-                    self.requests[rid].output_token_ids.extend(row)
++                        if isinstance(sample, torch.Tensor):
++                            from vllm.v1.outputs import SamplerOutput
++
++                            if sample.ndim == 1:
++                                sample = sample.unsqueeze(-1)
++                            sample = SamplerOutput(
++                                sampled_token_ids=sample,
++                                logprobs_tensors=None,
++                            )
++                    else:
++                        sample = self.sampler(logits, metadata)
++                    sampled = sample.sampled_token_ids.cpu().tolist()
++                    for rid, row in zip(ids, sampled, strict=True):
++                        self.requests[rid].output_token_ids.extend(row)
++                if self._spec_proposer is not None:
++                    from vllm.v1.outputs import DraftTokenIds
++
++                    draft_lists = []
++                    for i, rid in enumerate(ids):
++                        state = self.requests[rid]
++                        if lengths[i] >= len(state.prompt_token_ids):
++                            draft_lists.append(
++                                self._spec_proposer.propose(
++                                    state.prompt_token_ids + state.output_token_ids
++                                )
++                            )
++                        else:
++                            draft_lists.append([])
++                    self._pending_draft_token_ids = DraftTokenIds(
++                        req_ids=list(ids),
++                        draft_token_ids=draft_lists,
++                    )
+                 post_sample = getattr(self.model, "post_sample_multimodal_outputs", None)
+                 if callable(post_sample) and isinstance(output, OmniOutput):
+                     multimodal_outputs = post_sample(
+@@ -616,31 +833,36 @@ class MetalNativeModelRunner(OmniConnectorModelRunnerMixin):
+                             "sparse multimodal payload length does not match request ids"
+                         )
+         mm_cpu = build_mm_cpu(flat_mm)
++        include_hidden = (
++            not sparse
++            and not self.is_generation
++            and getattr(self.model, "omni_pooler_payload_include_hidden", True)
++        )
++        hidden_cpu = hidden.detach().cpu().contiguous() if include_hidden else None
+         payloads = []
+         for i, rid in enumerate(ids):
+             begin, end = starts[i : i + 2]
+-            payload = (
+-                {}
+-                if sparse and rid not in sparse_index
+-                else build_omni_mm_payload(
+-                    combined_multimodal_outputs=None,
+-                    mm_cpu=mm_cpu,
+-                    rid=rid,
+-                    idx=i,
+-                    start=begin,
+-                    end=end,
+-                    audio_sparse_output=sparse,
+-                    sparse_mm_index=sparse_index,
+-                    hidden_seq_len=len(tokens),
+-                    scheduled_seq_len=len(tokens),
++            if not sparse and not mm_cpu:
++                payload = {}
++            else:
++                payload = (
++                    {}
++                    if sparse and rid not in sparse_index
++                    else build_omni_mm_payload(
++                        combined_multimodal_outputs=None,
++                        mm_cpu=mm_cpu,
++                        rid=rid,
++                        idx=i,
++                        start=begin,
++                        end=end,
++                        audio_sparse_output=sparse,
++                        sparse_mm_index=sparse_index,
++                        hidden_seq_len=len(tokens),
++                        scheduled_seq_len=len(tokens),
++                    )
+                 )
+-            )
+-            if (
+-                not sparse
+-                and not self.is_generation
+-                and getattr(self.model, "omni_pooler_payload_include_hidden", True)
+-            ):
+-                payload["hidden_states"] = hidden[begin:end].detach().cpu().contiguous()
++            if include_hidden:
++                payload["hidden_states"] = hidden_cpu[begin:end]
+             payloads.append(snapshot_mm_payload(payload))
+         for payload in payloads:
+             self._validate_payload(payload)
+diff --git a/vllm_omni_metal/native/spec_decode.py b/vllm_omni_metal/native/spec_decode.py
+new file mode 100644
+index 0000000..4c1b132
+--- /dev/null
++++ b/vllm_omni_metal/native/spec_decode.py
+@@ -0,0 +1,129 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Generic speculative decoding proposer and lossless target verification for native Metal AR."""
++
++from __future__ import annotations
++
++import torch
++
++
++class NgramDraftProposer:
++    """Stateless N-gram suffix matcher matching vLLM's method='ngram' contract."""
++
++    def __init__(
++        self,
++        *,
++        num_speculative_tokens: int,
++        prompt_lookup_max: int = 4,
++        prompt_lookup_min: int = 1,
++    ):
++        if num_speculative_tokens <= 0:
++            raise ValueError("num_speculative_tokens must be positive")
++        if prompt_lookup_min <= 0 or prompt_lookup_max < prompt_lookup_min:
++            raise ValueError("invalid prompt_lookup_min/max bounds")
++        self.num_speculative_tokens = int(num_speculative_tokens)
++        self.max_n = int(prompt_lookup_max)
++        self.min_n = int(prompt_lookup_min)
++
++    def propose(self, token_ids: list[int]) -> list[int]:
++        """Return up to num_speculative_tokens draft token IDs from the longest suffix match."""
++        n_total = len(token_ids)
++        if n_total <= self.min_n:
++            return []
++        max_window = min(self.max_n, n_total - 1)
++        for window in range(max_window, self.min_n - 1, -1):
++            suffix = token_ids[-window:]
++            # Search from most recent occurrence backwards for recency bias.
++            limit = n_total - window - 1
++            for start in range(limit, -1, -1):
++                if token_ids[start : start + window] == suffix:
++                    begin = start + window
++                    end = min(begin + self.num_speculative_tokens, n_total)
++                    if end > begin:
++                        return list(token_ids[begin:end])
++        return []
++
++
++def verify_draft_tokens_greedy(
++    logits: torch.Tensor,
++    draft_token_ids: list[int],
++) -> list[int]:
++    """Lossless greedy verification of K draft tokens against K+1 target logit rows.
++
++    Returns 1..K+1 accepted tokens (exact match to sequential greedy decoding).
++    """
++    k = len(draft_token_ids)
++    if logits.ndim != 2 or logits.shape[0] != k + 1:
++        raise ValueError(f"expected logits shape ({k + 1}, vocab), got {tuple(logits.shape)}")
++    target_tokens = torch.argmax(logits, dim=-1).cpu().tolist()
++    accepted: list[int] = []
++    for idx, draft_tok in enumerate(draft_token_ids):
++        target_tok = int(target_tokens[idx])
++        accepted.append(target_tok)
++        if target_tok != draft_tok:
++            return accepted
++    # All K draft tokens matched; emit bonus token from position K.
++    accepted.append(int(target_tokens[k]))
++    return accepted
++
++
++def verify_draft_tokens_stochastic(
++    logits: torch.Tensor,
++    draft_token_ids: list[int],
++    *,
++    temperature: float,
++    top_p: float = 1.0,
++    top_k: int = -1,
++    generator: torch.Generator | None = None,
++) -> list[int]:
++    """Exact lossless rejection sampling for deterministic-draft (e.g. ngram) proposals.
++
++    For a deterministic draft distribution q(d) = 1:
++      - Accept draft d with probability p_target(d).
++      - On rejection, sample correction token from normalize(p_target with p(d) = 0).
++      - If all K accepted, sample bonus token from p_target(K).
++    """
++    k = len(draft_token_ids)
++    if logits.ndim != 2 or logits.shape[0] != k + 1:
++        raise ValueError(f"expected logits shape ({k + 1}, vocab), got {tuple(logits.shape)}")
++    if temperature <= 0:
++        return verify_draft_tokens_greedy(logits, draft_token_ids)
++
++    scaled = logits.float() / float(temperature)
++    vocab = scaled.shape[-1]
++    if 0 < top_k < vocab:
++        top_vals, _ = torch.topk(scaled, top_k, dim=-1)
++        cutoff = top_vals[:, -1:].expand_as(scaled)
++        scaled = scaled.masked_fill(scaled < cutoff, float("-inf"))
++    probs = torch.softmax(scaled, dim=-1)
++    if 0.0 < top_p < 1.0:
++        sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)
++        cum_probs = torch.cumsum(sorted_probs, dim=-1)
++        remove = (cum_probs - sorted_probs) > top_p
++        sorted_probs = sorted_probs.masked_fill(remove, 0.0)
++        probs = torch.zeros_like(probs).scatter_(-1, sorted_idx, sorted_probs)
++        probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
++
++    uniforms = torch.rand(k, device=probs.device, dtype=torch.float32, generator=generator)
++    accepted: list[int] = []
++    for idx, draft_tok in enumerate(draft_token_ids):
++        if draft_tok < 0 or draft_tok >= vocab:
++            raise ValueError("draft token outside model vocabulary")
++        p_row = probs[idx]
++        p_draft = p_row[draft_tok]
++        if float(uniforms[idx].item()) < float(p_draft.item()):
++            accepted.append(int(draft_tok))
++        else:
++            residual = p_row.clone()
++            residual[draft_tok] = 0.0
++            mass = float(residual.sum().item())
++            if mass <= 1e-12:
++                accepted.append(int(draft_tok))
++            else:
++                residual = residual / mass
++                sampled = int(torch.multinomial(residual, 1, generator=generator).item())
++                accepted.append(sampled)
++            return accepted
++
++    bonus = int(torch.multinomial(probs[k], 1, generator=generator).item())
++    accepted.append(bonus)
++    return accepted
 diff --git a/vllm_omni_metal/native/worker.py b/vllm_omni_metal/native/worker.py
-index d03ad59..0e30c3c 100644
+index d03ad59..6cfab24 100644
 --- a/vllm_omni_metal/native/worker.py
 +++ b/vllm_omni_metal/native/worker.py
-@@ -90,6 +90,8 @@ class MetalNativeWorker(OmniWorkerMixin, WorkerBase):
+@@ -21,16 +21,18 @@ def validate_native_config(config):
+     parallel = config.parallel_config
+     if parallel.world_size != 1 or parallel.distributed_executor_backend not in (None, "uni"):
+         raise NotImplementedError("native Metal requires single-device uni execution")
+-    if config.lora_config or config.speculative_config or config.kv_transfer_config:
+-        raise NotImplementedError(
+-            "native Metal does not support LoRA, speculative or cross-engine KV transfer"
+-        )
++    if config.lora_config or config.kv_transfer_config:
++        raise NotImplementedError("native Metal does not support LoRA or cross-engine KV transfer")
++    if config.speculative_config is not None:
++        method = getattr(config.speculative_config, "method", None)
++        if method != "ngram":
++            raise NotImplementedError(
++                f"native Metal speculative decoding currently supports method='ngram' only, got {method!r}"
++            )
+     if config.model_config.dtype not in MetalOmniPlatform.supported_dtypes:
+         raise ValueError("unsupported native Metal dtype")
+     if config.model_config.quantization or config.cache_config.cache_dtype != "auto":
+         raise NotImplementedError("native Metal requires unquantized model and KV weights")
+-    if config.cache_config.enable_prefix_caching:
+-        raise NotImplementedError("native Metal model-state prefix caching is not yet implemented")
+     if config.scheduler_config.async_scheduling:
+         raise NotImplementedError("native Metal requires synchronous scheduling")
+     backend = config.attention_config.backend
+@@ -90,6 +92,8 @@ class MetalNativeWorker(OmniWorkerMixin, WorkerBase):
      def determine_available_memory(self):
          gc.collect()
          MetalOmniPlatform.synchronize()
@@ -158,3 +2979,1084 @@ index d03ad59..0e30c3c 100644
          free, total = MetalOmniPlatform.get_device_memory()
          requested = self.cache_config.kv_cache_memory_bytes
          if requested is not None:
+@@ -154,6 +158,9 @@ class MetalNativeWorker(OmniWorkerMixin, WorkerBase):
+     def execute_model(self, scheduler_output):
+         return self.model_runner.execute_model(scheduler_output)
+ 
++    def take_draft_token_ids(self):
++        return self.model_runner.take_draft_token_ids()
++
+     def update_max_model_len(self, max_model_len):
+         if max_model_len <= 0:
+             raise ValueError("max_model_len must be positive")
+diff --git a/vllm_omni_metal/ops/activation.py b/vllm_omni_metal/ops/activation.py
+index 46beb4a..ac35548 100644
+--- a/vllm_omni_metal/ops/activation.py
++++ b/vllm_omni_metal/ops/activation.py
+@@ -57,12 +57,11 @@ class MetalSiluAndMul(SiluAndMul):
+     def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
+         config = get_current_vllm_config_or_none()
+         worker = getattr(getattr(config, "parallel_config", None), "worker_cls", "")
+-        if (
+-            isinstance(worker, str)
+-            and worker.startswith("vllm_omni_metal.native.worker.")
+-            and _supports_compiled_silu(x)
+-        ):
+-            return _silu_and_mul_mps(x)
++        if isinstance(worker, str) and worker.startswith("vllm_omni_metal.native.worker."):
++            if aot_kernels.supports_silu(x):
++                return aot_kernels.silu_and_mul(x)
++            if _supports_compiled_silu(x):
++                return _silu_and_mul_mps(x)
+         return self.forward_native(x)
+ 
+ 
+diff --git a/vllm_omni_metal/ops/aot_kernels.py b/vllm_omni_metal/ops/aot_kernels.py
+index d1da5a6..cbd2bf2 100644
+--- a/vllm_omni_metal/ops/aot_kernels.py
++++ b/vllm_omni_metal/ops/aot_kernels.py
+@@ -9,6 +9,8 @@ import os
+ import shutil
+ import subprocess
+ import tempfile
++from contextlib import contextmanager
++from contextvars import ContextVar
+ from functools import cache
+ from pathlib import Path
+ 
+@@ -18,7 +20,29 @@ import torch
+ from vllm_omni_metal.ops.mps_attention import _check_artifact, _check_private_directory
+ 
+ _SOURCE = Path(__file__).parents[1] / "_native/elementwise.metal"
++_QUANT_SOURCE = Path(__file__).parents[1] / "_native/quantized_matmul.metal"
+ _SCALARS = {torch.float32: "float", torch.float16: "half", torch.bfloat16: "bfloat"}
++_QUANT_SCALARS = {torch.float16: "half", torch.bfloat16: "bfloat"}
++_QUANT_NONFINITE_FLAG: ContextVar[torch.Tensor | None] = ContextVar(
++    "omni_metal_quant_nonfinite_flag", default=None
++)
++
++
++def current_quantized_nonfinite_flag():
++    return _QUANT_NONFINITE_FLAG.get()
++
++
++@contextmanager
++def step_quantized_finite_scope(device):
++    """Share one 4-byte GPU non-finite flag across all AOT quantized layers in a step."""
++    flag = torch.zeros(1, dtype=torch.int32, device=device)
++    token = _QUANT_NONFINITE_FLAG.set(flag)
++    try:
++        yield flag
++    finally:
++        _QUANT_NONFINITE_FLAG.reset(token)
++    if int(flag.item()) != 0:
++        raise ValueError("activation and output must contain only finite values")
+ 
+ 
+ def _artifact_path(dtype):
+@@ -106,15 +130,87 @@ def supports_silu(x):
+ def silu_and_mul(x):
+     width = x.shape[-1] // 2
+     result = torch.empty(x.shape[:-1] + (width,), dtype=x.dtype, device=x.device)
++    rows = x.numel() // (2 * width)
++    if (
++        x.dtype in (torch.float16, torch.bfloat16)
++        and width % 4 == 0
++        and x.storage_offset() == 0
++        and not x.is_neg()
++    ):
++        total4 = rows * (width // 4)
++        group = 256 if total4 >= 256 else max(32, ((total4 + 31) // 32) * 32)
++        _library(x.dtype).swiglu_rs_vec4(
++            x,
++            result,
++            (rows, width // 4),
++            threads=total4,
++            group_size=group,
++        )
++        return result
++    total = result.numel()
++    # Explicit 256-thread groups avoid tiny auto-selected threadgroups on Apple Silicon.
++    group = 256 if total >= 256 else max(32, ((total + 31) // 32) * 32)
+     _library(x.dtype).swiglu_rs_f16(
+         x,
+         x[..., width:],
+         result,
+-        x.numel() // (2 * width),
++        rows,
+         width,
+         0,
+         0,
+-        threads=result.numel(),
++        threads=total,
++        group_size=group,
++    )
++    return result
++
++
++def supports_snake_beta(x, alpha_exp, inv_beta):
++    """AOT FP32 SnakeBeta domain for contiguous [B, C, L] MPS tensors."""
++    return (
++        isinstance(x, torch.Tensor)
++        and isinstance(alpha_exp, torch.Tensor)
++        and isinstance(inv_beta, torch.Tensor)
++        and x.device.type == "mps"
++        and x.dtype == torch.float32
++        and x.ndim == 3
++        and min(x.shape) > 0
++        and x.numel() < 2**31
++        and x.is_contiguous()
++        and not x.requires_grad
++        and not x.is_neg()
++        and not x.is_conj()
++        and alpha_exp.device == x.device
++        and alpha_exp.dtype == torch.float32
++        and alpha_exp.shape == (x.shape[1],)
++        and alpha_exp.is_contiguous()
++        and not alpha_exp.requires_grad
++        and not alpha_exp.is_neg()
++        and inv_beta.device == x.device
++        and inv_beta.dtype == torch.float32
++        and inv_beta.shape == (x.shape[1],)
++        and inv_beta.is_contiguous()
++        and not inv_beta.requires_grad
++        and not inv_beta.is_neg()
++        and _library(torch.float32) is not None
++    )
++
++
++def snake_beta(x, alpha_exp, inv_beta):
++    """Single-dispatch FP32 SnakeBeta: x + (sin(x * alpha_exp)^2) * inv_beta."""
++    if not supports_snake_beta(x, alpha_exp, inv_beta):
++        raise ValueError("unsupported snake_beta inputs or missing AOT artifact")
++    result = torch.empty_like(x)
++    _, channels, length = x.shape
++    total = x.numel()
++    group = 256 if total >= 256 else max(32, ((total + 31) // 32) * 32)
++    _library(torch.float32).snake_beta_f32(
++        x,
++        alpha_exp,
++        inv_beta,
++        result,
++        (total, channels, length),
++        threads=total,
++        group_size=group,
+     )
+     return result
+ 
+@@ -179,6 +275,154 @@ def add_rms_norm(x, residual, weight, epsilon):
+     return result, summed
+ 
+ 
++def supports_rms_norm(x, weight=None):
++    """AOT single-dispatch RMSNorm domain for contiguous MPS FP16/BF16 tensors."""
++    return (
++        x.device.type == "mps"
++        and x.dtype in (torch.float16, torch.bfloat16)
++        and x.ndim > 0
++        and 0 < x.numel() < 2**31
++        and 0 < x.shape[-1] < 2**31
++        and x.is_contiguous()
++        and not x.requires_grad
++        and (
++            weight is None
++            or (
++                weight.shape == (x.shape[-1],)
++                and weight.dtype == x.dtype
++                and weight.device == x.device
++                and weight.is_contiguous()
++                and not weight.requires_grad
++            )
++        )
++        and _library(x.dtype) is not None
++    )
++
++
++def rms_norm(x, weight, epsilon):
++    """Single-dispatch RMSNorm with FP32 variance and cast-before-weight ordering."""
++    if not _supports_add_rms_norm_epsilon(epsilon):
++        raise ValueError("AOT rms_norm requires zero or finite normal FP32 epsilon")
++    if not supports_rms_norm(x, weight):
++        raise ValueError("unsupported AOT rms_norm inputs or missing artifact")
++    result = torch.empty_like(x)
++    _library(x.dtype).rms_norm_f16(
++        x,
++        x if weight is None else weight,
++        result,
++        x.shape[-1],
++        float(epsilon),
++        int(weight is not None),
++        threads=(256, x.numel() // x.shape[-1]),
++        group_size=(256, 1),
++    )
++    return result
++
++
++def supports_bias_gelu_tanh(x, bias=None):
++    """AOT exact tanh-approximated GELU with optional bias add."""
++    return (
++        x.device.type == "mps"
++        and x.dtype in _SCALARS
++        and x.ndim > 0
++        and 0 < x.numel() < 2**31
++        and 0 < x.shape[-1] < 2**31
++        and x.is_contiguous()
++        and not x.requires_grad
++        and (
++            bias is None
++            or (
++                bias.shape == (x.shape[-1],)
++                and bias.dtype == x.dtype
++                and bias.device == x.device
++                and bias.is_contiguous()
++                and not bias.requires_grad
++            )
++        )
++        and _library(x.dtype) is not None
++    )
++
++
++def bias_gelu_tanh(x, bias=None):
++    """Single-dispatch exact FP32 GELU(tanh) with optional bias addition."""
++    if not supports_bias_gelu_tanh(x, bias):
++        raise ValueError("unsupported AOT bias_gelu_tanh inputs or missing artifact")
++    result = torch.empty_like(x)
++    total = x.numel()
++    group = 256 if total >= 256 else max(32, ((total + 31) // 32) * 32)
++    _library(x.dtype).bias_gelu_tanh_f16(
++        x,
++        x if bias is None else bias,
++        result,
++        total,
++        x.shape[-1],
++        int(bias is not None),
++        threads=total,
++        group_size=group,
++    )
++    return result
++
++
++def supports_group_norm_silu(x, num_groups, weight=None, bias=None):
++    """AOT NCHW GroupNorm + optional affine + optional SiLU."""
++    return (
++        x.device.type == "mps"
++        and x.dtype in _SCALARS
++        and x.ndim == 4
++        and 0 < num_groups <= x.shape[1]
++        and x.shape[1] % num_groups == 0
++        and 0 < x.numel() < 2**31
++        and x.is_contiguous()
++        and not x.requires_grad
++        and (
++            weight is None
++            or (
++                weight.shape == (x.shape[1],)
++                and weight.dtype == x.dtype
++                and weight.device == x.device
++                and weight.is_contiguous()
++                and not weight.requires_grad
++            )
++        )
++        and (
++            bias is None
++            or (
++                bias.shape == (x.shape[1],)
++                and bias.dtype == x.dtype
++                and bias.device == x.device
++                and bias.is_contiguous()
++                and not bias.requires_grad
++            )
++        )
++        and _library(x.dtype) is not None
++    )
++
++
++def group_norm_silu(x, num_groups, weight=None, bias=None, eps=1e-6, *, silu=True):
++    """Fused NCHW GroupNorm + affine + optional SiLU in one dispatch per (batch, group)."""
++    if not _supports_add_rms_norm_epsilon(eps):
++        raise ValueError("AOT group_norm_silu requires zero or finite normal FP32 epsilon")
++    if not supports_group_norm_silu(x, num_groups, weight, bias):
++        raise ValueError("unsupported AOT group_norm_silu inputs or missing artifact")
++    result = torch.empty_like(x)
++    n, c, h, w = x.shape
++    flags = int(weight is not None) | (int(bias is not None) << 1) | (int(bool(silu)) << 2)
++    _library(x.dtype).group_norm_silu_nchw(
++        x,
++        x if weight is None else weight,
++        x if bias is None else bias,
++        result,
++        c,
++        num_groups,
++        h * w,
++        float(eps),
++        flags,
++        threads=(num_groups * 256, n),
++        group_size=(256, 1),
++    )
++    return result
++
++
+ def cached_neox_rope(x, cos, sin, rotary_dim):
+     tokens, heads, dim = x.shape
+     result = x.clone(memory_format=torch.contiguous_format)
+@@ -241,7 +485,9 @@ def separate_silu_mul(gate, up):
+     if not supports_separate_silu(gate, up):
+         raise ValueError("unsupported separate SiLU inputs or missing AOT artifact")
+     result = torch.empty_like(gate)
+-    _library(gate.dtype).swiglu_f16(gate, up, result, gate.numel(), threads=gate.numel())
++    total = gate.numel()
++    group = 256 if total >= 256 else max(32, ((total + 31) // 32) * 32)
++    _library(gate.dtype).swiglu_f16(gate, up, result, total, threads=total, group_size=group)
+     return result
+ 
+ 
+@@ -521,12 +767,517 @@ def qk_norm_rotary(query, key, query_weight, key_weight, freqs, query_eps=1e-6,
+     return q_out, k_out
+ 
+ 
++def supports_qk_rms_norm_rotary_strided(
++    query,
++    key,
++    query_weight,
++    key_weight,
++    freqs,
++    *,
++    rot_dim=None,
++    query_eps=1e-6,
++    key_eps=1e-6,
++    apply_norm=True,
++):
++    if (
++        not isinstance(query, torch.Tensor)
++        or not isinstance(key, torch.Tensor)
++        or query.device.type != "mps"
++        or key.device != query.device
++        or query.dtype not in _SCALARS
++        or key.dtype != query.dtype
++        or query.ndim != 4
++        or key.ndim != 4
++        or query.shape[:2] != key.shape[:2]
++        or query.shape[-1] != key.shape[-1]
++        or query.requires_grad
++        or key.requires_grad
++        or query.is_neg()
++        or key.is_neg()
++        or query.is_conj()
++        or key.is_conj()
++        or query.storage_offset() != 0
++        or key.storage_offset() != 0
++        or query.stride(-1) != 1
++        or key.stride(-1) != 1
++        or min(query.shape) <= 0
++        or min(key.shape) <= 0
++        or query.numel() >= 2**31
++        or key.numel() >= 2**31
++    ):
++        return False
++    d = query.shape[-1]
++    rdim = d if rot_dim is None else int(rot_dim)
++    if rdim <= 0 or rdim > d or rdim % 2 != 0:
++        return False
++    if apply_norm:
++        for w in (query_weight, key_weight):
++            if w is not None and (
++                w.dtype != query.dtype
++                or w.device != query.device
++                or w.shape != (d,)
++                or not _diffusion_tensor_supported(w)
++            ):
++                return False
++        if not (
++            _supports_add_rms_norm_epsilon(query_eps) and _supports_add_rms_norm_epsilon(key_eps)
++        ):
++            return False
++    return (
++        isinstance(freqs, torch.Tensor)
++        and freqs.is_contiguous()
++        and not freqs.is_conj()
++        and not freqs.is_neg()
++        and not freqs.requires_grad
++        and freqs.storage_offset() == 0
++        and freqs.dtype == torch.complex64
++        and freqs.device == query.device
++        and freqs.shape
++        in (
++            (query.shape[1], rdim // 2),
++            (1, query.shape[1], rdim // 2),
++            (query.shape[0], query.shape[1], rdim // 2),
++        )
++        and _diffusion_library(query.dtype) is not None
++    )
++
++
++def qk_rms_norm_rotary_strided(
++    query,
++    key,
++    query_weight,
++    key_weight,
++    freqs,
++    *,
++    rot_dim=None,
++    query_eps=1e-6,
++    key_eps=1e-6,
++    apply_norm=True,
++):
++    """Single-dispatch strided Q/K RMSNorm + partial/full interleaved complex RoPE."""
++    if not supports_qk_rms_norm_rotary_strided(
++        query,
++        key,
++        query_weight,
++        key_weight,
++        freqs,
++        rot_dim=rot_dim,
++        query_eps=query_eps,
++        key_eps=key_eps,
++        apply_norm=apply_norm,
++    ):
++        raise ValueError("unsupported strided QK norm rotary inputs or missing AOT artifact")
++    b, s, qh, d = query.shape
++    kh = key.shape[2]
++    rdim = d if rot_dim is None else int(rot_dim)
++    q_out = torch.empty(query.shape, dtype=query.dtype, device=query.device)
++    k_out = torch.empty(key.shape, dtype=key.dtype, device=key.device)
++    meta = (
++        b,
++        s,
++        qh,
++        kh,
++        d,
++        rdim,
++        int(freqs.ndim == 3 and freqs.shape[0] != 1),
++        int(apply_norm and query_weight is not None),
++        int(apply_norm and key_weight is not None),
++        int(bool(apply_norm)),
++        query.stride(0),
++        query.stride(1),
++        query.stride(2),
++        key.stride(0),
++        key.stride(1),
++        key.stride(2),
++        q_out.stride(0),
++        q_out.stride(1),
++        q_out.stride(2),
++        k_out.stride(0),
++        k_out.stride(1),
++        k_out.stride(2),
++    )
++    _diffusion_library(query.dtype).qk_rms_norm_rotary_strided(
++        query,
++        key,
++        query if query_weight is None else query_weight,
++        key if key_weight is None else key_weight,
++        torch.view_as_real(freqs),
++        q_out,
++        k_out,
++        meta,
++        float(query_eps),
++        float(key_eps),
++        threads=(256, b * s * (qh + kh)),
++        group_size=(256, 1),
++    )
++    return q_out, k_out
++
++
++def supports_neox_qk_rms_norm_rotary_strided(
++    query,
++    key,
++    query_weight,
++    key_weight,
++    cos,
++    sin,
++    *,
++    rot_dim=None,
++    query_eps=1e-6,
++    key_eps=1e-6,
++    apply_norm=True,
++):
++    if (
++        not isinstance(query, torch.Tensor)
++        or not isinstance(key, torch.Tensor)
++        or query.device.type != "mps"
++        or key.device != query.device
++        or query.dtype not in _SCALARS
++        or key.dtype != query.dtype
++        or query.ndim != 4
++        or key.ndim != 4
++        or query.shape[:2] != key.shape[:2]
++        or query.shape[-1] != key.shape[-1]
++        or query.requires_grad
++        or key.requires_grad
++        or query.is_neg()
++        or key.is_neg()
++        or query.is_conj()
++        or key.is_conj()
++        or query.storage_offset() != 0
++        or key.storage_offset() != 0
++        or query.stride(-1) != 1
++        or key.stride(-1) != 1
++        or min(query.shape) <= 0
++        or min(key.shape) <= 0
++        or query.numel() >= 2**31
++        or key.numel() >= 2**31
++    ):
++        return False
++    d = query.shape[-1]
++    rdim = d if rot_dim is None else int(rot_dim)
++    if rdim <= 0 or rdim > d or rdim % 2 != 0:
++        return False
++    if apply_norm:
++        for w in (query_weight, key_weight):
++            if w is not None and (
++                w.dtype != query.dtype
++                or w.device != query.device
++                or w.shape != (d,)
++                or not _diffusion_tensor_supported(w)
++            ):
++                return False
++        if not (
++            _supports_add_rms_norm_epsilon(query_eps) and _supports_add_rms_norm_epsilon(key_eps)
++        ):
++            return False
++    expected_shapes = (
++        (query.shape[1], rdim // 2),
++        (1, query.shape[1], rdim // 2),
++        (query.shape[0], query.shape[1], rdim // 2),
++    )
++    for table in (cos, sin):
++        if (
++            not isinstance(table, torch.Tensor)
++            or table.device != query.device
++            or table.dtype != torch.float32
++            or not table.is_contiguous()
++            or table.is_conj()
++            or table.is_neg()
++            or table.requires_grad
++            or table.storage_offset() != 0
++            or table.shape not in expected_shapes
++        ):
++            return False
++    return cos.shape == sin.shape and _diffusion_library(query.dtype) is not None
++
++
++def neox_qk_rms_norm_rotary_strided(
++    query,
++    key,
++    query_weight,
++    key_weight,
++    cos,
++    sin,
++    *,
++    rot_dim=None,
++    query_eps=1e-6,
++    key_eps=1e-6,
++    apply_norm=True,
++):
++    """Single-dispatch strided Q/K RMSNorm + partial/full split-half NeoX RoPE."""
++    if not supports_neox_qk_rms_norm_rotary_strided(
++        query,
++        key,
++        query_weight,
++        key_weight,
++        cos,
++        sin,
++        rot_dim=rot_dim,
++        query_eps=query_eps,
++        key_eps=key_eps,
++        apply_norm=apply_norm,
++    ):
++        raise ValueError("unsupported NeoX strided QK norm rotary inputs or missing AOT artifact")
++    b, s, qh, d = query.shape
++    kh = key.shape[2]
++    rdim = d if rot_dim is None else int(rot_dim)
++    q_out = torch.empty(query.shape, dtype=query.dtype, device=query.device)
++    k_out = torch.empty(key.shape, dtype=key.dtype, device=key.device)
++    meta = (
++        b,
++        s,
++        qh,
++        kh,
++        d,
++        rdim,
++        int(cos.ndim == 3 and cos.shape[0] != 1),
++        int(apply_norm and query_weight is not None),
++        int(apply_norm and key_weight is not None),
++        int(bool(apply_norm)),
++        query.stride(0),
++        query.stride(1),
++        query.stride(2),
++        key.stride(0),
++        key.stride(1),
++        key.stride(2),
++        q_out.stride(0),
++        q_out.stride(1),
++        q_out.stride(2),
++        k_out.stride(0),
++        k_out.stride(1),
++        k_out.stride(2),
++    )
++    _diffusion_library(query.dtype).neox_qk_rms_norm_rotary_strided(
++        query,
++        key,
++        query if query_weight is None else query_weight,
++        key if key_weight is None else key_weight,
++        cos,
++        sin,
++        q_out,
++        k_out,
++        meta,
++        float(query_eps),
++        float(key_eps),
++        threads=(256, b * s * (qh + kh)),
++        group_size=(256, 1),
++    )
++    return q_out, k_out
++
++
++def _quant_artifact_path(dtype):
++    digest = hashlib.sha256(Path(__file__).read_bytes() + _QUANT_SOURCE.read_bytes())
++    digest.update(torch.__version__.encode())
++    return (
++        Path.home()
++        / ".cache/vllm-omni-metal/aot/quantized_matmul"
++        / digest.hexdigest()
++        / f"{_QUANT_SCALARS[dtype]}.metallib"
++    )
++
++
++@cache
++def _quant_library(dtype):
++    if dtype not in _QUANT_SCALARS:
++        return None
++    path = _quant_artifact_path(dtype)
++    if not path.exists() and not path.is_symlink():
++        return None
++    _check_artifact(path)
++    return torch.mps.load_metallib(path)
++
++
++def has_quantized_matmul(dtype):
++    return _quant_library(dtype) is not None
++
++
++def build_quantized_matmul_kernels():
++    """Offline, explicit Metal compiler invocation for affine group64 W4A16/W8A16."""
++    if (
++        psutil.virtual_memory().available < 3 * 1024**3
++        or shutil.disk_usage(Path.home()).free < 512 * 1024**2
++    ):
++        raise RuntimeError("quantized_matmul build requires 3 GiB headroom and 512 MiB disk")
++    if not shutil.which("xcrun"):
++        raise RuntimeError("quantized_matmul build requires an installed Apple Metal compiler")
++    found = subprocess.run(["xcrun", "--find", "metal"], capture_output=True, text=True, timeout=5)
++    if found.returncode:
++        raise RuntimeError("Apple Metal compiler unavailable; no tools are installed automatically")
++    for dtype, scalar in _QUANT_SCALARS.items():
++        path = _quant_artifact_path(dtype)
++        for directory in (path.parent.parent.parent, path.parent.parent, path.parent):
++            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
++            _check_private_directory(directory)
++        with (path.parent / "build.lock").open("a") as lock:
++            fcntl.flock(lock, fcntl.LOCK_EX)
++            if path.exists() or path.is_symlink():
++                _check_artifact(path)
++                continue
++            with tempfile.TemporaryDirectory(prefix="build-", dir=path.parent) as temporary:
++                source = Path(temporary) / "quantized_matmul.metal"
++                air = Path(temporary) / "quantized_matmul.air"
++                target = Path(temporary) / "quantized_matmul.metallib"
++                source.write_text(f"#define QMV_ELT {scalar}\n" + _QUANT_SOURCE.read_text())
++                subprocess.run(
++                    [
++                        "xcrun",
++                        "metal",
++                        "-std=metal3.1",
++                        "-fno-fast-math",
++                        "-c",
++                        str(source),
++                        "-o",
++                        str(air),
++                    ],
++                    check=True,
++                    timeout=60,
++                )
++                subprocess.run(
++                    ["xcrun", "metallib", str(air), "-o", str(target)], check=True, timeout=60
++                )
++                os.replace(target, path)
++    _quant_library.cache_clear()
++    return _quant_artifact_path(torch.float16).parent
++
++
++def supports_quantized_matmul(x, w_packed, scales, offsets, *, bits, bias=None):
++    if bits not in (4, 8):
++        return False
++    if (
++        not isinstance(x, torch.Tensor)
++        or x.device.type != "mps"
++        or x.dtype not in _QUANT_SCALARS
++        or x.ndim < 1
++        or not x.is_contiguous()
++        or x.requires_grad
++    ):
++        return False
++    k = x.shape[-1]
++    if k <= 0 or k % 64 != 0:
++        return False
++    rows = x.numel() // k
++    if rows <= 0:
++        return False
++    packed_cols = k // (32 // bits)
++    num_groups = k // 64
++    if (
++        not isinstance(w_packed, torch.Tensor)
++        or w_packed.device != x.device
++        or w_packed.dtype not in (torch.int32, torch.uint32)
++        or w_packed.ndim != 2
++        or w_packed.shape[1] != packed_cols
++        or not w_packed.is_contiguous()
++    ):
++        return False
++    n = w_packed.shape[0]
++    if n <= 0:
++        return False
++    for tensor in (scales, offsets):
++        if (
++            not isinstance(tensor, torch.Tensor)
++            or tensor.device != x.device
++            or tensor.dtype != x.dtype
++            or tensor.shape != (n, num_groups)
++            or not tensor.is_contiguous()
++        ):
++            return False
++    if bias is not None and (
++        not isinstance(bias, torch.Tensor)
++        or bias.device != x.device
++        or bias.dtype != x.dtype
++        or bias.shape != (n,)
++        or not bias.is_contiguous()
++    ):
++        return False
++    return _quant_library(x.dtype) is not None
++
++
++def quantized_matmul(x, w_packed, scales, offsets, *, bits, bias=None, nonfinite_flag=None):
++    """Zero-bridge Torch-stream affine group64 W4A16/W8A16 linear projection."""
++    if not supports_quantized_matmul(x, w_packed, scales, offsets, bits=bits, bias=bias):
++        raise ValueError("unsupported quantized_matmul inputs or missing AOT artifact")
++    k = x.shape[-1]
++    rows = x.numel() // k
++    n = w_packed.shape[0]
++    result = torch.empty((*x.shape[:-1], n), dtype=x.dtype, device=x.device)
++    flag = nonfinite_flag
++    if flag is None:
++        flag = _QUANT_NONFINITE_FLAG.get()
++    if flag is None:
++        flag = torch.zeros(1, dtype=torch.int32, device=x.device)
++    lib = _quant_library(x.dtype)
++    if rows == 1:
++        kernel = lib.qmv_affine_w4_g64 if bits == 4 else lib.qmv_affine_w8_g64
++        groups_x = (n + 7) // 8
++        kernel(
++            x,
++            w_packed,
++            scales,
++            offsets,
++            scales if bias is None else bias,
++            result,
++            flag,
++            int(rows),
++            int(n),
++            int(k),
++            int(bias is not None),
++            threads=(groups_x * 64, 1),
++            group_size=(64, 1),
++        )
++    elif rows < 24:
++        kernel = lib.qmm_affine_w4_g64 if bits == 4 else lib.qmm_affine_w8_g64
++        groups_x = (n + 31) // 32
++        groups_y = (rows + 7) // 8
++        kernel(
++            x,
++            w_packed,
++            scales,
++            offsets,
++            scales if bias is None else bias,
++            result,
++            flag,
++            int(rows),
++            int(n),
++            int(k),
++            int(bias is not None),
++            threads=(groups_x * 128, groups_y),
++            group_size=(128, 1),
++        )
++    else:
++        kernel = lib.qmm_large_affine_w4_g64 if bits == 4 else lib.qmm_large_affine_w8_g64
++        groups_x = (n + 31) // 32
++        groups_y = (rows + 31) // 32
++        kernel(
++            x,
++            w_packed,
++            scales,
++            offsets,
++            scales if bias is None else bias,
++            result,
++            flag,
++            int(rows),
++            int(n),
++            int(k),
++            int(bias is not None),
++            threads=(groups_x * 128, groups_y),
++            group_size=(128, 1),
++        )
++    return result
++
++
+ if __name__ == "__main__":
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument(
+         "--diffusion", action="store_true", help="Also prepare diffusion rotary and norm fusions"
+     )
++    parser.add_argument(
++        "--quantized",
++        action="store_true",
++        help="Also prepare Torch-stream affine group64 W4A16/W8A16 matmul kernels",
++    )
+     args = parser.parse_args()
+     print(build_elementwise_kernels())
+     if args.diffusion:
+         print(build_diffusion_kernels())
++    if args.quantized:
++        print(build_quantized_matmul_kernels())
+diff --git a/vllm_omni_metal/ops/metal_attention.py b/vllm_omni_metal/ops/metal_attention.py
+index f0719b3..504a715 100644
+--- a/vllm_omni_metal/ops/metal_attention.py
++++ b/vllm_omni_metal/ops/metal_attention.py
+@@ -61,18 +61,7 @@ def paged_attention(query, key, value, cache, metadata, scale, sliding_window, o
+     if output is not None:
+         validate_output(output, query, key, value, cache)
+ 
+-    width = max((length + cache.shape[2] - 1) // cache.shape[2] for length in metadata.seq_lens)
+-    tables = []
+-    slots = []
+-    for request, length in enumerate(metadata.seq_lens):
+-        begin, end = metadata.query_start_loc[request : request + 2]
+-        pages = (length + cache.shape[2] - 1) // cache.shape[2]
+-        table = metadata.block_tables[request][:pages]
+-        tables.append(table + [0] * (width - pages))
+-        slots.extend(
+-            table[pos // cache.shape[2]] * cache.shape[2] + pos % cache.shape[2]
+-            for pos in range(length - (end - begin), length)
+-        )
++    block_size = cache.shape[2]
+     if native is not None:
+         if (
+             max(cache.stride(1), cache.stride(3), heads * head_size, key.shape[1] * head_size)
+@@ -86,25 +75,59 @@ def paged_attention(query, key, value, cache, metadata, scale, sliding_window, o
+             if output is not None and output.is_contiguous()
+             else torch.empty_like(query, memory_format=torch.contiguous_format)
+         )
+-        sequences = len(metadata.seq_lens)
+-        table_elements = sequences * width
+-        # One asynchronous transfer for the int32 metadata; keep copies on the Torch stream.
+-        packed = torch.tensor(
+-            [block for table in tables for block in table]
+-            + metadata.seq_lens
+-            + metadata.query_start_loc,
+-            dtype=torch.int32,
+-        ).to(query.device, non_blocking=True)
++        cache_key = (block_size, query.device)
++        prepared_cache = getattr(metadata, "_mps_prepared_cache", None)
++        prepared = prepared_cache.get(cache_key) if prepared_cache is not None else None
++        if prepared is None:
++            width = max((length + block_size - 1) // block_size for length in metadata.seq_lens)
++            tables = []
++            slots = []
++            for request, length in enumerate(metadata.seq_lens):
++                begin, end = metadata.query_start_loc[request : request + 2]
++                pages = (length + block_size - 1) // block_size
++                table = metadata.block_tables[request][:pages]
++                tables.append(table + [0] * (width - pages))
++                slots.extend(
++                    table[pos // block_size] * block_size + pos % block_size
++                    for pos in range(length - (end - begin), length)
++                )
++            sequences = len(metadata.seq_lens)
++            table_elements = sequences * width
++            # One asynchronous transfer for int32 metadata and one for int64 slots,
++            # shared across all attention layers in the same KV group for this step.
++            packed = torch.tensor(
++                [block for table in tables for block in table]
++                + metadata.seq_lens
++                + metadata.query_start_loc,
++                dtype=torch.int32,
++            ).to(query.device, non_blocking=True)
++            slots_tensor = torch.tensor(slots, dtype=torch.int64).to(
++                query.device, non_blocking=True
++            )
++            prepared = (
++                slots_tensor,
++                packed[:table_elements].view(sequences, width),
++                packed[table_elements : table_elements + sequences],
++                packed[table_elements + sequences :],
++            )
++            if prepared_cache is None:
++                try:
++                    metadata._mps_prepared_cache = {cache_key: prepared}
++                except AttributeError:
++                    pass
++            else:
++                prepared_cache[cache_key] = prepared
++        slots_tensor, block_tables_tensor, seq_lens_tensor, query_start_tensor = prepared
+         native.forward(
+             query.contiguous(),
+             key.contiguous(),
+             value.contiguous(),
+             cache[0],
+             cache[1],
+-            torch.tensor(slots, dtype=torch.int64).to(query.device, non_blocking=True),
+-            packed[:table_elements].view(sequences, width),
+-            packed[table_elements : table_elements + sequences],
+-            packed[table_elements + sequences :],
++            slots_tensor,
++            block_tables_tensor,
++            seq_lens_tensor,
++            query_start_tensor,
+             result,
+             max_length,
+             scale,
+@@ -118,6 +141,19 @@ def paged_attention(query, key, value, cache, metadata, scale, sliding_window, o
+             return output
+         return result.reshape(rows, -1)
+ 
++    width = max((length + block_size - 1) // block_size for length in metadata.seq_lens)
++    tables = []
++    slots = []
++    for request, length in enumerate(metadata.seq_lens):
++        begin, end = metadata.query_start_loc[request : request + 2]
++        pages = (length + block_size - 1) // block_size
++        table = metadata.block_tables[request][:pages]
++        tables.append(table + [0] * (width - pages))
++        slots.extend(
++            table[pos // block_size] * block_size + pos % block_size
++            for pos in range(length - (end - begin), length)
++        )
++
+     import mlx.core as mx
+     from vllm_metal.metal import get_ops
+     from vllm_metal.tensor_bridge import mlx_to_torch, torch_to_mlx
+diff --git a/vllm_omni_metal/ops/normalization.py b/vllm_omni_metal/ops/normalization.py
+index 647954a..7f98bb9 100644
+--- a/vllm_omni_metal/ops/normalization.py
++++ b/vllm_omni_metal/ops/normalization.py
+@@ -29,6 +29,10 @@ def rms_norm(
+     epsilon: float,
+     variance_size: int | None = None,
+ ) -> torch.Tensor:
++    if aot_kernels._supports_add_rms_norm_epsilon(epsilon) and aot_kernels.supports_rms_norm(
++        x, weight
++    ):
++        return aot_kernels.rms_norm(x, weight, epsilon)
+     return torch.nn.functional.rms_norm(x, (x.shape[-1],), weight, epsilon)
+ 
+ 
+diff --git a/vllm_omni_metal/quantization/linear.py b/vllm_omni_metal/quantization/linear.py
+index 7fdf08e..23427e8 100644
+--- a/vllm_omni_metal/quantization/linear.py
++++ b/vllm_omni_metal/quantization/linear.py
+@@ -354,12 +354,14 @@ class QuantizedLinear(torch.nn.Module):
+         raise TypeError("use QuantizedLinear.from_linear for explicit load-time construction")
+ 
+     @classmethod
+-    def from_linear(cls, linear, *, group_size=GROUP_SIZE, bits=8):
++    def from_linear(cls, linear, *, group_size=GROUP_SIZE, bits=8, check_finite=True):
+         _group(group_size)
+         _bits(bits)
+         tensors = _linear(linear, mps=True, bits=bits)
+         import mlx.core as mx
+-        from vllm_metal.tensor_bridge import torch_to_mlx
++        from vllm_metal.tensor_bridge import mlx_to_torch, torch_to_mlx
++
++        from vllm_omni_metal.ops import aot_kernels
+ 
+         module = cls.__new__(cls)
+         torch.nn.Module.__init__(module)
+@@ -372,6 +374,7 @@ class QuantizedLinear(torch.nn.Module):
+         module.training = linear.training
+         module.metrics = {"calls": 0, "rows": 0}
+         module.source_bytes = int(sum(t.numel() * t.element_size() for t in tensors))
++        module._check_finite = bool(check_finite)
+         with mx.stream(mx.gpu):
+             shared_weight = torch_to_mlx(linear.weight)
+             packed, scales, offsets = mx.quantize(
+@@ -384,11 +387,32 @@ class QuantizedLinear(torch.nn.Module):
+             mx.eval(*arrays, finite)
+             if not bool(finite.item()):
+                 raise ValueError("quantized affine data overflowed; original Linear is unchanged")
+-        module._packed = packed
+-        module._scales = scales
+-        module._offsets = offsets
+-        module._bias = bias
+         module.storage_bytes = int(sum(array.nbytes for array in arrays))
++        if aot_kernels.has_quantized_matmul(module.dtype):
++            # Convert once at load time to owned MPS Torch tensors; zero MLX bridge in forward.
++            module._aot_backend = True
++            module._t_packed = (
++                mlx_to_torch(packed.view(mx.int32), module.device).clone().contiguous()
++            )
++            module._t_scales = mlx_to_torch(scales, module.device).clone().contiguous()
++            module._t_offsets = mlx_to_torch(offsets, module.device).clone().contiguous()
++            module._t_bias = (
++                None if linear.bias is None else linear.bias.detach().clone().contiguous()
++            )
++            module._packed = None
++            module._scales = None
++            module._offsets = None
++            module._bias = None
++        else:
++            module._aot_backend = False
++            module._packed = packed
++            module._scales = scales
++            module._offsets = offsets
++            module._bias = bias
++            module._t_packed = None
++            module._t_scales = None
++            module._t_offsets = None
++            module._t_bias = None
+         return module
+ 
+     def _apply(self, fn, recurse=True):
+@@ -411,6 +435,33 @@ class QuantizedLinear(torch.nn.Module):
+         rows = x.numel() // self.in_features
+         if rows == 0:
+             result = x.new_empty((*x.shape[:-1], self.out_features))
++        elif getattr(self, "_aot_backend", False):
++            from vllm_omni_metal.ops import aot_kernels
++
++            shared_flag = aot_kernels.current_quantized_nonfinite_flag()
++            if shared_flag is not None and shared_flag.device == self.device:
++                result = aot_kernels.quantized_matmul(
++                    x,
++                    self._t_packed,
++                    self._t_scales,
++                    self._t_offsets,
++                    bits=self.bits,
++                    bias=self._t_bias,
++                    nonfinite_flag=shared_flag,
++                )
++            else:
++                local_flag = torch.zeros(1, dtype=torch.int32, device=self.device)
++                result = aot_kernels.quantized_matmul(
++                    x,
++                    self._t_packed,
++                    self._t_scales,
++                    self._t_offsets,
++                    bits=self.bits,
++                    bias=self._t_bias,
++                    nonfinite_flag=local_flag,
++                )
++                if getattr(self, "_check_finite", True) and int(local_flag.item()) != 0:
++                    raise ValueError("activation and output must contain only finite values")
+         else:
+             import mlx.core as mx
+             from vllm_metal.tensor_bridge import mlx_to_torch, torch_to_mlx

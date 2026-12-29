@@ -7,12 +7,12 @@ raw_targets=()
 for arg in "$@"; do
   case "$arg" in
     -h|--help)
-      echo "用法：./start.sh [--rebuild] [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|vidudirector|all]..."
+      echo "用法：./start.sh [--rebuild] [gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|vidudirector|higgspodcast|yue2gate|seedvr2gate|qwenimagegate|mossgate|paddleocrgate|wevisonegate|minicpm5gate|h2ogate|all]..."
       echo "默认 gateway；共享后端指纹未变时默认复用已验证环境并保留已有模型私有环境；加 --rebuild 强制安全停服重建；dynamic 准备全部 11 个动态模型。模式见 runtime_mgmt/model-lifecycle.json。"
       exit 0 ;;
     --rebuild)
       rebuild=true ;;
-    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|vidudirector|all)
+    gateway|lifecycle|dynamic|h2o|higgs|yue2|moss|paddleocr|qwenimage|seedvr2|wevisone|minicpm5|viduavatar|viduediting|vidudirector|higgspodcast|yue2gate|seedvr2gate|qwenimagegate|mossgate|paddleocrgate|wevisonegate|minicpm5gate|h2ogate|all)
       raw_targets+=("$arg") ;;
     *)
       echo "未知参数或服务：${arg}；运行 ./start.sh --help 查看用法。" >&2
@@ -64,11 +64,65 @@ if [ "${#targets[@]}" -eq 1 ] && [ "${targets[0]}" = lifecycle ]; then
   python3 -I ./runtime_mgmt/lifecycle_control.py status
   exit 0
 fi
-if [ "$rebuild" = true ] || has_target gateway || has_target vidudirector || has_target viduavatar || has_target viduediting || has_target dynamic || has_target all || \
-    ! curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:9013/health >/dev/null; then
-  ./composes/vidu-s3-director/start.sh
+if has_target vidudirector; then
+  ./composes/vidu-s3-director/start.sh --build
+elif [ "$rebuild" = true ] || has_target viduavatar || has_target viduediting || has_target dynamic || has_target all || \
+    ! docker image inspect local/vidu-s3-director:local >/dev/null 2>&1; then
+  docker compose -f ./composes/vidu-s3-director/docker-compose.yml build
 fi
-if [ "${#targets[@]}" -eq 1 ] && [ "${targets[0]}" = vidudirector ]; then
+if has_target higgspodcast; then
+  ./composes/higgs-tts-3-podcast/start.sh --build
+elif [ "$rebuild" = true ] || has_target higgs || has_target dynamic || has_target all; then
+  ./composes/higgs-tts-3-podcast/start.sh --prepare-only
+fi
+if has_target yue2gate; then
+  ./composes/yue2-3b-gate/start.sh --build
+elif [ "$rebuild" = true ] || has_target yue2 || has_target dynamic || has_target all; then
+  ./composes/yue2-3b-gate/start.sh --prepare-only
+fi
+if has_target seedvr2gate; then
+  ./composes/seedvr2-gate/start.sh --build
+elif [ "$rebuild" = true ] || has_target seedvr2 || has_target dynamic || has_target all; then
+  ./composes/seedvr2-gate/start.sh --prepare-only
+fi
+if has_target qwenimagegate; then
+  ./composes/qwen-image-2.1-turbo-gate/start.sh --build
+elif [ "$rebuild" = true ] || has_target qwenimage || has_target dynamic || has_target all; then
+  ./composes/qwen-image-2.1-turbo-gate/start.sh --prepare-only
+fi
+if has_target mossgate; then
+  ./composes/moss-transcribe-diarize-gate/start.sh --build
+elif [ "$rebuild" = true ] || has_target moss || has_target dynamic || has_target all; then
+  ./composes/moss-transcribe-diarize-gate/start.sh --prepare-only
+fi
+if has_target paddleocrgate; then
+  ./composes/paddleocr-vl-gate/start.sh --build
+elif [ "$rebuild" = true ] || has_target paddleocr || has_target dynamic || has_target all; then
+  ./composes/paddleocr-vl-gate/start.sh --prepare-only
+fi
+if has_target wevisonegate; then
+  ./composes/wevisone-vl-4b-gate/start.sh --build
+elif [ "$rebuild" = true ] || has_target wevisone || has_target dynamic || has_target all; then
+  ./composes/wevisone-vl-4b-gate/start.sh --prepare-only
+fi
+if has_target minicpm5gate; then
+  ./composes/minicpm5-15b-a2.5b-gate/start.sh --build
+elif [ "$rebuild" = true ] || has_target minicpm5 || has_target dynamic || has_target all; then
+  ./composes/minicpm5-15b-a2.5b-gate/start.sh --prepare-only
+fi
+if has_target h2ogate; then
+  ./composes/h2o-lightning-4b-gate/start.sh --build
+elif [ "$rebuild" = true ] || has_target h2o || has_target dynamic || has_target all; then
+  ./composes/h2o-lightning-4b-gate/start.sh --prepare-only
+fi
+only_sidecars=true
+for t in "${targets[@]}"; do
+  case "$t" in
+    vidudirector|higgspodcast|yue2gate|seedvr2gate|qwenimagegate|mossgate|paddleocrgate|wevisonegate|minicpm5gate|h2ogate) ;;
+    *) only_sidecars=false; break ;;
+  esac
+done
+if [ "$only_sidecars" = true ]; then
   exit 0
 fi
 if [ "$rebuild" = true ] || has_target gateway || has_target wevisone || has_target minicpm5 || has_target viduavatar || has_target viduediting || has_target all || \
@@ -200,7 +254,7 @@ for target in "${targets[@]}"; do
       for service in h2o higgs yue2 moss paddleocr qwenimage seedvr2 wevisone minicpm5 viduavatar viduediting; do
         add_model "$service"
       done ;;
-    gateway|lifecycle|vidudirector) ;;
+    gateway|lifecycle|vidudirector|higgspodcast|yue2gate|seedvr2gate|qwenimagegate|mossgate|paddleocrgate|wevisonegate|minicpm5gate|h2ogate) ;;
     *) add_model "$target" ;;
   esac
 done

@@ -228,7 +228,7 @@ def _canonical_image(data: bytes) -> tuple[Image.Image, str]:
                 # Do not copy EXIF or ancillary source metadata into the PNG.
                 rgb.info.clear()
                 with BytesIO() as output:
-                    rgb.save(output, format="PNG")
+                    rgb.save(output, format="PNG", compress_level=1)
                     if output.tell() > _MAX_IMAGE_BYTES:
                         raise _ChatError(413, "Canonical image exceeds 25 MiB")
                     encoded = base64.b64encode(output.getvalue()).decode("ascii")

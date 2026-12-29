@@ -130,6 +130,7 @@ config = {
         'H2O_MODEL_REVISION': release['revision'],
         'VLLM_METAL_BACKEND': 'mlx',
         'VLLM_METAL_BUILD_FROM_SOURCE': '0',
+        'VLLM_METAL_COMPILED_MLP': '1',
         'PYTORCH_ENABLE_MPS_FALLBACK': '0',
         **runpy.run_path(str(Path.cwd().parents[1] / 'common_env' / 'prepare_optimizations.py'))[
             'optimization_environment'](),

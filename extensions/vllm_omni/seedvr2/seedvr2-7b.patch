@@ -1,13 +1,11 @@
 diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/models/seedvr2/nadit.py
+index 417dc43..6d74e1c 100644
 --- a/vllm_omni/diffusion/models/seedvr2/nadit.py
 +++ b/vllm_omni/diffusion/models/seedvr2/nadit.py
-@@ -361,6 +361,44 @@
-         vid_k = apply_rotary_emb(vid_freqs, vid_k.transpose(0, 1)).transpose(0, 1)
-         txt_q = apply_rotary_emb(txt_freqs, txt_q.transpose(0, 1)).transpose(0, 1)
-         txt_k = apply_rotary_emb(txt_freqs, txt_k.transpose(0, 1)).transpose(0, 1)
-+        return vid_q, vid_k, txt_q, txt_k
-+
-+
+@@ -364,6 +364,44 @@ class NaMMRotaryEmbedding3d(nn.Module):
+         return vid_q, vid_k, txt_q, txt_k
+ 
+ 
 +class NaVideoRotaryEmbedding3d(NaMMRotaryEmbedding3d):
 +    """7B reference pixel RoPE: video only, no text offset or text rotation."""
 +
@@ -43,10 +41,13 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
 +    def forward(self, vid_q, vid_k, vid_freqs, txt_q, txt_k, txt_freqs):
 +        vid_q = apply_rotary_emb(vid_freqs, vid_q.transpose(0, 1)).transpose(0, 1)
 +        vid_k = apply_rotary_emb(vid_freqs, vid_k.transpose(0, 1)).transpose(0, 1)
-         return vid_q, vid_k, txt_q, txt_k
++        return vid_q, vid_k, txt_q, txt_k
++
++
+ #: Bumped whenever assignment or routing semantics change.
+ PLANNER_VERSION = 1
  
- 
-@@ -1435,6 +1473,23 @@
+@@ -1435,6 +1473,23 @@ SEEDVR2_3B_CONFIG: dict = {
      "vid_out_norm": True,
  }
  
@@ -70,7 +71,19 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
  
  # =============================================================================
  # Reference-faithful building blocks
-@@ -1583,6 +1638,19 @@
+@@ -1490,6 +1545,11 @@ class RMSNorm(nn.Module):
+             self.register_parameter("weight", None)
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
++        if x.device.type == "mps" and x.dtype in (torch.float16, torch.bfloat16) and (self.weight is None or self.weight.dtype == x.dtype):
++            from vllm_omni_metal.ops import aot_kernels
++
++            if aot_kernels.supports_rms_norm(x, self.weight):
++                return aot_kernels.rms_norm(x, self.weight, self.eps)
+         input_dtype = x.dtype
+         # Squaring finite FP16 activations above ~256 overflows to infinity,
+         # silently zeroing the entire token when it is divided by the RMS.
+@@ -1583,6 +1643,28 @@ class TimeEmbedding(nn.Module):
          return self.proj_out(emb)
  
  
@@ -84,13 +97,38 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
 +        self.proj_out = nn.Linear(dim * expand_ratio, dim)
 +
 +    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        if x.device.type == "mps" and type(self.proj_in) is nn.Linear:
++            from vllm_omni_metal.ops import aot_kernels
++
++            h = F.linear(x, self.proj_in.weight)
++            if aot_kernels.supports_bias_gelu_tanh(h, self.proj_in.bias):
++                return self.proj_out(aot_kernels.bias_gelu_tanh(h, self.proj_in.bias))
++            if self.proj_in.bias is not None:
++                h = h + self.proj_in.bias
++            return self.proj_out(self.act(h))
 +        return self.proj_out(self.act(self.proj_in(x)))
 +
 +
  class SwiGLUMLP(nn.Module):
      """Reference SwiGLU MLP (``multiple_of=256``, no biases)."""
  
-@@ -1651,6 +1719,7 @@
+@@ -1595,7 +1677,14 @@ class SwiGLUMLP(nn.Module):
+         self.proj_out = nn.Linear(hidden, dim, bias=False)
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        return self.proj_out(F.silu(self.proj_in_gate(x)) * self.proj_in(x))
++        gate = self.proj_in_gate(x)
++        up = self.proj_in(x)
++        if gate.device.type == "mps":
++            from vllm_omni_metal.ops import aot_kernels
++
++            if aot_kernels.supports_separate_silu(gate, up):
++                return self.proj_out(aot_kernels.separate_silu_mul(gate, up))
++        return self.proj_out(F.silu(gate) * up)
+ 
+ 
+ # =============================================================================
+@@ -1651,6 +1740,7 @@ class NaSwinAttention(nn.Module):
          qk_norm_eps: float,
          rope_dim: int,
          shared_weights: bool,
@@ -98,7 +136,7 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
          use_varlen_kernel: bool = True,
      ) -> None:
          super().__init__()
-@@ -1674,7 +1743,8 @@
+@@ -1674,7 +1764,8 @@ class NaSwinAttention(nn.Module):
              MMArg(head_dim, head_dim),
              shared_weights=shared_weights,
          )
@@ -108,7 +146,69 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
          # Window-local attention is communication free by construction, so the
          # shared layer must never re-shard it through a parallel strategy.
          self.attention = Attention(
-@@ -1800,10 +1870,13 @@
+@@ -1729,9 +1820,58 @@ class NaSwinAttention(nn.Module):
+         vid_q, vid_k, vid_v = self._split_heads(vid_qkv)
+         txt_q, txt_k, txt_v = self._split_heads(txt_qkv)
+ 
+-        vid_q, txt_q = self.norm_q(vid_q, txt_q)
+-        vid_k, txt_k = self.norm_k(vid_k, txt_k)
+-        vid_q, vid_k, txt_q, txt_k = self._apply_rope(vid_q, vid_k, txt_q, txt_k, ctx)
++        if vid_q.device.type == "mps":
++            from vllm_omni_metal.ops import aot_kernels
++
++            vq_norm = self.norm_q.all if self.norm_q.shared_weights else self.norm_q.vid
++            vk_norm = self.norm_k.all if self.norm_k.shared_weights else self.norm_k.vid
++            tq_norm = self.norm_q.all if self.norm_q.shared_weights else self.norm_q.txt
++            tk_norm = self.norm_k.all if self.norm_k.shared_weights else self.norm_k.txt
++            vid_freqs = self.rope.window_freqs_batch(ctx.window_shapes, ctx.text_len, device=vid_q.device, dtype=torch.float32)
++            if vid_freqs.shape[0] != vid_q.shape[0]:
++                raise ValueError(f"window RoPE covers {vid_freqs.shape[0]} rows but the video shard has {vid_q.shape[0]}")
++            v_ang = vid_freqs[-vid_q.shape[0] :, 0::2].contiguous()
++            vid_c64 = torch.polar(torch.ones_like(v_ang), v_ang)
++            vq_u = vid_q.unsqueeze(0)
++            vk_c = vid_k.contiguous().unsqueeze(0)
++            if aot_kernels.supports_qk_rms_norm_rotary_strided(
++                vq_u, vk_c, vq_norm.weight, vk_norm.weight, vid_c64,
++                rot_dim=vid_freqs.shape[-1], query_eps=vq_norm.eps, key_eps=vk_norm.eps, apply_norm=True,
++            ):
++                vq_o, vk_o = aot_kernels.qk_rms_norm_rotary_strided(
++                    vq_u, vk_c, vq_norm.weight, vk_norm.weight, vid_c64,
++                    rot_dim=vid_freqs.shape[-1], query_eps=vq_norm.eps, key_eps=vk_norm.eps, apply_norm=True,
++                )
++                vid_q, vid_k = vq_o[0], vk_o[0]
++                txt_freqs = self.rope.text_freqs(ctx.text_len, device=txt_q.device, dtype=torch.float32)
++                if txt_freqs.shape[-1] > 0:
++                    t_ang = txt_freqs[-txt_q.shape[0] :, 0::2].contiguous()
++                    txt_c64 = torch.polar(torch.ones_like(t_ang), t_ang)
++                    tq_u = txt_q.unsqueeze(0)
++                    tk_c = txt_k.contiguous().unsqueeze(0)
++                    if aot_kernels.supports_qk_rms_norm_rotary_strided(
++                        tq_u, tk_c, tq_norm.weight, tk_norm.weight, txt_c64,
++                        rot_dim=txt_freqs.shape[-1], query_eps=tq_norm.eps, key_eps=tk_norm.eps, apply_norm=True,
++                    ):
++                        tq_o, tk_o = aot_kernels.qk_rms_norm_rotary_strided(
++                            tq_u, tk_c, tq_norm.weight, tk_norm.weight, txt_c64,
++                            rot_dim=txt_freqs.shape[-1], query_eps=tq_norm.eps, key_eps=tk_norm.eps, apply_norm=True,
++                        )
++                        txt_q, txt_k = tq_o[0], tk_o[0]
++                    else:
++                        txt_q, txt_k = tq_norm(txt_q), tk_norm(txt_k)
++                        txt_q = apply_rotary_emb(txt_freqs, txt_q.transpose(0, 1)).transpose(0, 1)
++                        txt_k = apply_rotary_emb(txt_freqs, txt_k.transpose(0, 1)).transpose(0, 1)
++                else:
++                    txt_q, txt_k = tq_norm(txt_q), tk_norm(txt_k)
++            else:
++                vid_q, txt_q = self.norm_q(vid_q, txt_q)
++                vid_k, txt_k = self.norm_k(vid_k, txt_k)
++                vid_q, vid_k, txt_q, txt_k = self._apply_rope(vid_q, vid_k, txt_q, txt_k, ctx)
++        else:
++            vid_q, txt_q = self.norm_q(vid_q, txt_q)
++            vid_k, txt_k = self.norm_k(vid_k, txt_k)
++            vid_q, vid_k, txt_q, txt_k = self._apply_rope(vid_q, vid_k, txt_q, txt_k, ctx)
+ 
+         joint_q = pack_joint_windows(vid_q, txt_q, ctx)
+         joint_k = pack_joint_windows(vid_k, txt_k, ctx)
+@@ -1800,12 +1940,15 @@ class NaMMSRTransformerBlock(nn.Module):
          shared_weights: bool,
          rope_dim: int,
          is_last_layer: bool,
@@ -123,7 +223,9 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
          dims = MMArg(vid_dim, txt_dim)
 +        self._fp32_text_residual = mlp_type == "normal"
          self.attn_norm = MMModule(
-@@ -1817,6 +1890,7 @@
+             lambda d: RMSNorm(int(d), eps=norm_eps, elementwise_affine=False), dims, shared_weights=shared_weights
+         )
+@@ -1817,6 +1960,7 @@ class NaMMSRTransformerBlock(nn.Module):
              qk_bias=qk_bias,
              qk_norm_eps=norm_eps,
              rope_dim=rope_dim,
@@ -131,7 +233,7 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
              shared_weights=shared_weights,
              use_varlen_kernel=use_varlen_kernel,
          )
-@@ -1827,7 +1901,7 @@
+@@ -1827,7 +1971,7 @@ class NaMMSRTransformerBlock(nn.Module):
              vid_only=is_last_layer,
          )
          self.mlp = MMModule(
@@ -140,7 +242,7 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
          )
          self.ada = MMModule(
              lambda d: AdaSingle(int(d), emb_dim, layers=["attn", "mlp"]),
-@@ -1844,6 +1918,10 @@
+@@ -1844,6 +1988,10 @@ class NaMMSRTransformerBlock(nn.Module):
          vid = vid_ada(vid, emb, layer, mode)
          if txt is not None and not self.ada.vid_only:
              txt_ada = self.ada.all if self.ada.shared_weights else self.ada.txt
@@ -151,7 +253,7 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
              txt = txt_ada(txt, emb, layer, mode)
          return vid, txt
  
-@@ -1905,10 +1983,12 @@
+@@ -1905,10 +2053,12 @@ class SeedVR2NaDiT(nn.Module):
          rope_type: str = "mmrope3d",
          rope_dim: int = 128,
          vid_out_norm: bool = True,
@@ -165,7 +267,7 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
              raise NotImplementedError(f"unsupported rope_type {rope_type!r} for SeedVR2")
          txt_dim = vid_dim
          emb_dim = emb_dim or 6 * vid_dim
-@@ -1939,7 +2019,8 @@
+@@ -1939,7 +2089,8 @@ class SeedVR2NaDiT(nn.Module):
                      mlp_type=mlp_type,
                      shared_weights=not (index < mm_layers),
                      rope_dim=rope_dim,
@@ -175,7 +277,7 @@ diff --git a/vllm_omni/diffusion/models/seedvr2/nadit.py b/vllm_omni/diffusion/m
                      use_varlen_kernel=use_varlen_kernel,
                  )
                  for index in range(num_layers)
-@@ -1947,7 +2028,7 @@
+@@ -1947,7 +2098,7 @@ class SeedVR2NaDiT(nn.Module):
          )
  
          self.vid_out_norm = RMSNorm(vid_dim, eps=norm_eps, elementwise_affine=True) if vid_out_norm else None
@@ -515,3 +617,22 @@ diff --git a/vllm_omni/diffusion/model_metadata.py b/vllm_omni/diffusion/model_m
      "Sam3Pipeline": DiffusionModelMetadata(
          supports_multimodal_inputs=True,
          max_multimodal_image_inputs=1,
+diff --git a/vllm_omni/diffusion/models/seedvr2/vae.py b/vllm_omni/diffusion/models/seedvr2/vae.py
+index 827dcbd..8df616a 100644
+--- a/vllm_omni/diffusion/models/seedvr2/vae.py
++++ b/vllm_omni/diffusion/models/seedvr2/vae.py
+@@ -96,6 +96,14 @@ class TemporalContext:
+ def _frame_norm_silu(norm: nn.GroupNorm, x: torch.Tensor, context: TemporalContext | None = None) -> torch.Tensor:
+     if context is not None and context.spatial is not None:
+         return F.silu(context.spatial.normalize(norm, x))
++    if x.device.type == "mps":
++        from vllm_omni_metal.ops import aot_kernels
++
++        frames = x.shape[2]
++        x4 = rearrange(x, "b c t h w -> (b t) c h w").contiguous()
++        if aot_kernels.supports_group_norm_silu(x4, norm.num_groups, norm.weight, norm.bias):
++            out4 = aot_kernels.group_norm_silu(x4, norm.num_groups, norm.weight, norm.bias, norm.eps, silu=True)
++            return rearrange(out4, "(b t) c h w -> b c t h w", t=frames)
+     return F.silu(_frame_norm(norm, x))
+ 
+ 

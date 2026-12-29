@@ -15,7 +15,7 @@
 - plist 路径：`~/Library/Application Support/minicpm5-15b-a2.5b/com.local.minicpm5-15b-a2.5b-metal.plist`
 - 日志路径：`~/Library/Logs/minicpm5-15b-a2.5b-metal.log`、`~/Library/Logs/minicpm5-15b-a2.5b-metal.error.log`
 - 生命周期：`dynamic` 模式，空闲 300 秒自动卸载，启动等待 600 秒，请求预算 1800 秒，冷启动前要求至少 34 GiB 可用内存。
-- 上下文与并发：`--dtype bfloat16 --max-model-len 32768 --max-num-seqs 4 --max-num-batched-tokens 8192 --gpu-memory-utilization 0.80`（准备阶段可通过 `VLLM_MAX_NUM_SEQS` 在 `1..16` 间调整并发度）。
+- 上下文与并发：`--dtype bfloat16 --max-model-len 16384 --max-num-seqs 2 --max-num-batched-tokens 2048 --gpu-memory-utilization 0.90`（准备阶段可通过 `VLLM_MAX_MODEL_LEN` 在 `1024..32768`、`VLLM_MAX_NUM_SEQS` 在 `1..16` 间调整；默认开启 `VLLM_METAL_COMPILED_MLP=1`）。
 - 思考与工具调用：启用 `--enable-auto-tool-choice --tool-call-parser minicpm5 --reasoning-parser qwen3`。默认开启思考模式；如需关闭思考模式，可在请求体传入 `"chat_template_kwargs": {"enable_thinking": false}`。
 - 结构化输出：启用 `--structured-outputs-config '{"backend":"xgrammar","reasoning_parser":"qwen3"}'`，支持 OpenAI `response_format`（`json_schema` / `json_object`）与思考模式、DSpark 投机解码协同工作。
 - 投机解码：启用 `--speculative-config '{"method":"dspark","model":"<本地 DSpark 缓存路径>","num_speculative_tokens":7}'` 与 `--additional-config '{"dspark_draft_quantization":"q4"}'`（草稿模型线性层采用 group64 affine Q4 加速、激活与 KV 保持 BF16，准备阶段可通过 `VLLM_SPECULATIVE_TOKENS` 在 `1..16` 间调整草稿长度、`VLLM_DSPARK_DRAFT_QUANTIZATION=off|q4` 切换草稿量化），不改变主模型输出分布。

@@ -89,7 +89,8 @@ def _bounded_int(env_name, default, minimum, maximum):
     return value
 
 
-max_num_seqs = _bounded_int('VLLM_MAX_NUM_SEQS', 4, 1, 16)
+max_model_len = _bounded_int('VLLM_MAX_MODEL_LEN', 16384, 1024, 32768)
+max_num_seqs = _bounded_int('VLLM_MAX_NUM_SEQS', 2, 1, 16)
 num_speculative_tokens = _bounded_int('VLLM_SPECULATIVE_TOKENS', 7, 1, 16)
 draft_quant = os.environ.get('VLLM_DSPARK_DRAFT_QUANTIZATION', 'q4').strip().lower()
 if draft_quant not in ('off', 'q4'):
@@ -115,10 +116,10 @@ program_args = [
     '--served-model-name', name,
     '--host', '127.0.0.1', '--port', '9010',
     '--dtype', 'bfloat16',
-    '--max-model-len', '32768',
+    '--max-model-len', str(max_model_len),
     '--max-num-seqs', str(max_num_seqs),
-    '--max-num-batched-tokens', '8192',
-    '--gpu-memory-utilization', '0.80',
+    '--max-num-batched-tokens', '2048',
+    '--gpu-memory-utilization', '0.90',
     '--enable-auto-tool-choice',
     '--tool-call-parser', 'minicpm5',
     '--reasoning-parser', 'qwen3',
@@ -139,6 +140,7 @@ config = {
         'PYTHONUNBUFFERED': '1', 'OMP_NUM_THREADS': '2',
         'VLLM_WORKER_MULTIPROC_METHOD': 'spawn',
         'VLLM_PLUGINS': 'metal,minicpm5_metal',
+        'VLLM_METAL_COMPILED_MLP': '1',
         'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
         **runpy.run_path(str(Path.cwd().parents[1] / 'common_env' / 'prepare_optimizations.py'))[
             'optimization_environment'](),

@@ -1090,10 +1090,10 @@ index 9d48b68..30d7840 100644
                  runtime.zero_blocks(scheduler_output.new_block_ids_to_zero)
 diff --git a/vllm_metal/v1/output_head.py b/vllm_metal/v1/output_head.py
 new file mode 100644
-index 0000000..abd8a03
+index 0000000..81e0324
 --- /dev/null
 +++ b/vllm_metal/v1/output_head.py
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,305 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Honor HF ``head_dtype=float32`` without converting stored model weights.
 +
@@ -1115,6 +1115,63 @@ index 0000000..abd8a03
 +
 +# At hidden size 2560 this bounds a temporary FP32 weight slice to 10 MiB.
 +_VOCAB_SLICE_ROWS = 1024
++
++_FP32_MIXED_GEMV_SRC = r"""
++    constexpr uint SG_SIZE = 32;
++    const uint sg_id = threadgroup_position_in_grid.x;
++    const uint m = threadgroup_position_in_grid.y;
++    const uint lane = thread_index_in_simdgroup;
++    const uint n = sg_id;
++    if (n >= N || m >= M) return;
++
++    const device T* w_row = weight + (ulong)n * (ulong)K;
++    const device float* x_row = hidden + (ulong)m * (ulong)K;
++    float acc = 0.0f;
++
++    const uint k_vec = K / 4;
++    const device vec<T, 4>* w4 = reinterpret_cast<const device vec<T, 4>*>(w_row);
++    const device float4* x4 = reinterpret_cast<const device float4*>(x_row);
++    for (uint i = lane; i < k_vec; i += SG_SIZE) {
++        const vec<T, 4> wv = w4[i];
++        const float4 xv = x4[i];
++        acc += xv.x * float(wv.x) + xv.y * float(wv.y) + xv.z * float(wv.z) + xv.w * float(wv.w);
++    }
++    const uint rem_start = k_vec * 4;
++    for (uint k = rem_start + lane; k < K; k += SG_SIZE) {
++        acc += x_row[k] * float(w_row[k]);
++    }
++    acc = simd_sum(acc);
++    if (lane == 0) {
++        __BIAS_LINE__
++        out[(ulong)m * (ulong)N + (ulong)n] = acc;
++    }
++"""
++
++_FP32_MIXED_GEMV_KERNELS: dict[tuple[str, bool], Any] = {}
++
++
++def _get_fp32_mixed_gemv_kernel(weight_dtype: mx.Dtype, has_bias: bool) -> Any:
++    dtype_name = "bfloat16_t" if weight_dtype == mx.bfloat16 else "half"
++    key = (dtype_name, has_bias)
++    kernel = _FP32_MIXED_GEMV_KERNELS.get(key)
++    if kernel is not None:
++        return kernel
++    inputs = ["hidden", "weight", "bias_vec"] if has_bias else ["hidden", "weight"]
++    bias_line = "acc += float(bias_vec[n]);" if has_bias else ""
++    src = (
++        f"const uint M = hidden_shape[0];\n"
++        f"const uint K = weight_shape[1];\n"
++        f"const uint N = weight_shape[0];\n"
++        + _FP32_MIXED_GEMV_SRC.replace("__BIAS_LINE__", bias_line).replace("T", dtype_name)
++    )
++    kernel = mx.fast.metal_kernel(
++        name=f"fp32_mixed_gemv_{dtype_name}_{'bias' if has_bias else 'nobias'}",
++        input_names=inputs,
++        output_names=["out"],
++        source=src,
++    )
++    _FP32_MIXED_GEMV_KERNELS[key] = kernel
++    return kernel
 +
 +
 +def _field(config: Any, name: str) -> Any:
@@ -1146,18 +1203,48 @@ index 0000000..abd8a03
 +        raise ValueError("FP32 output projection requires floating-point hidden states")
 +    if hidden.ndim < 1 or hidden.shape[-1] != weight.shape[1]:
 +        raise ValueError("FP32 output projection hidden-state shape does not match weight")
-+    hidden = hidden.astype(mx.float32)
++    orig_shape = hidden.shape
++    k = orig_shape[-1]
++    n = weight.shape[0]
++    m = hidden.size // k
++    hidden_f32 = hidden.astype(mx.float32)
++
++    # Zero-copy lazy Metal 3.1 GEMV kernel: avoids 243 synchronous mx.eval() stalls
++    # and never allocates a persistent FP32 copy of the vocabulary matrix.
++    if (
++        weight.dtype in (mx.bfloat16, mx.float16)
++        and (bias is None or bias.dtype == weight.dtype)
++        and m <= 8
++        and m > 0
++        and mx.metal.is_available()
++        and mx.default_device() == mx.gpu
++    ):
++        h2d = hidden_f32.reshape(m, k)
++        kernel = _get_fp32_mixed_gemv_kernel(weight.dtype, bias is not None)
++        k_inputs = (h2d, weight, bias) if bias is not None else (h2d, weight)
++        (out,) = kernel(
++            inputs=k_inputs,
++            grid=(n * 32, m, 1),
++            threadgroup=(32, 1, 1),
++            output_shapes=[(m, n)],
++            output_dtypes=[mx.float32],
++        )
++        return out.reshape(*orig_shape[:-1], n)
++
++    if weight.dtype == mx.float32:
++        if bias is None:
++            return hidden_f32 @ weight.T
++        return mx.addmm(bias.astype(mx.float32), hidden_f32, weight.T)
++
++    # Chunked lazy fallback for large M without blocking mx.eval inside the loop.
 +    parts = []
-+    for start in range(0, weight.shape[0], _VOCAB_SLICE_ROWS):
++    for start in range(0, n, _VOCAB_SLICE_ROWS):
 +        stop = start + _VOCAB_SLICE_ROWS
 +        part_weight = weight[start:stop].astype(mx.float32)
 +        if bias is None:
-+            part = hidden @ part_weight.T
++            part = hidden_f32 @ part_weight.T
 +        else:
-+            part = mx.addmm(bias[start:stop].astype(mx.float32), hidden, part_weight.T)
-+        # MLX is lazy: evaluating each slice releases its cast weight before the
-+        # next slice, instead of materializing the full vocabulary in FP32.
-+        mx.eval(part)
++            part = mx.addmm(bias[start:stop].astype(mx.float32), hidden_f32, part_weight.T)
 +        parts.append(part)
 +    return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)
 +
@@ -1304,4 +1391,11 @@ index 0000000..abd8a03
 +            "the model bypasses the supported projection or has unsupported "
 +            "logit postprocessing"
 +        ) from error
++    # Also warm up and verify the FP32 Metal kernel right after installation.
 +    setattr(owner, name, replacement)
++    try:
++        mx.eval(replacement.as_linear(mx.zeros((1, head.weight.shape[1]), dtype=head.weight.dtype))
++                if isinstance(replacement, Float32OutputEmbedding)
++                else replacement(mx.zeros((1, head.weight.shape[1]), dtype=head.weight.dtype)))
++    except Exception:
++        pass

@@ -26,11 +26,13 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import signal
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -379,9 +381,29 @@ class Manager:
                         "last": service.last_cold_start,
                     },
                 }
+        host_free_gib = None
+        if sys.platform == "darwin":
+            try:
+                mem = subprocess.run(
+                    ["/usr/sbin/sysctl", "-n", "hw.memsize"],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=2.0, check=False,
+                )
+                press = subprocess.run(
+                    ["/usr/bin/memory_pressure", "-Q"],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=2.0, check=False,
+                    env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+                )
+                if mem.returncode == 0 and press.returncode == 0:
+                    total = int(mem.stdout.strip())
+                    m = re.search(rb"System-wide memory free percentage:\s*(\d+)%", press.stdout)
+                    if total > 0 and m is not None:
+                        host_free_gib = round((total * int(m[1]) // 100) / (1024.0 ** 3), 2)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                host_free_gib = None
         return {
             "object": "model_lifecycle",
             "status": "stopping" if self._closing.is_set() else "ok",
+            "host_free_gib": host_free_gib,
             "services": services,
         }
 

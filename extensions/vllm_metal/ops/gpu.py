@@ -94,6 +94,47 @@ def qk_norm_rotary(query, key, query_weight, key_weight, freqs, query_eps=1e-6, 
     return operation(query, key, query_weight, key_weight, freqs, query_eps, key_eps)
 
 
+def bias_gelu_tanh(x, bias=None):
+    _mps(x, bias)
+    from vllm_omni_metal.ops import aot_kernels
+
+    if aot_kernels.supports_bias_gelu_tanh(x, bias):
+        return aot_kernels.bias_gelu_tanh(x, bias)
+    import torch.nn.functional as F
+
+    value = x if bias is None else (x + bias)
+    return F.gelu(value, approximate="tanh")
+
+
+def group_norm_silu(x, num_groups, weight=None, bias=None, eps=1e-6, *, silu=True):
+    _mps(x, weight, bias)
+    from vllm_omni_metal.ops import aot_kernels
+
+    if aot_kernels.supports_group_norm_silu(x, num_groups, weight, bias):
+        return aot_kernels.group_norm_silu(x, num_groups, weight, bias, eps, silu=silu)
+    import torch.nn.functional as F
+
+    out = F.group_norm(x, num_groups, weight, bias, eps)
+    return F.silu(out) if silu else out
+
+
+def qk_rms_norm_rotary_strided(
+    query, key, query_weight, key_weight, freqs, *, rot_dim=None, query_eps=1e-6, key_eps=1e-6, apply_norm=True
+):
+    _mps(query, key, query_weight, key_weight, freqs)
+    from vllm_omni_metal.ops import aot_kernels
+
+    if aot_kernels.supports_qk_rms_norm_rotary_strided(
+        query, key, query_weight, key_weight, freqs,
+        rot_dim=rot_dim, query_eps=query_eps, key_eps=key_eps, apply_norm=apply_norm,
+    ):
+        return aot_kernels.qk_rms_norm_rotary_strided(
+            query, key, query_weight, key_weight, freqs,
+            rot_dim=rot_dim, query_eps=query_eps, key_eps=key_eps, apply_norm=apply_norm,
+        )
+    raise ValueError("unsupported strided QK norm rotary inputs or missing AOT artifact")
+
+
 def register_mps_ops(config):
     """Register OOT implementations before model construction, only when selected."""
     from vllm_metal import envs
@@ -166,7 +207,34 @@ def register_mps_ops(config):
 def install(model, config, *, runtime="mlx"):
     """Install explicitly selected integrations; keep metadata free of tensors."""
     if runtime == "mlx":
-        return {"runtime": "mlx", "native": ["paged_attention", "normalization", "rope", "compiled_mlp"], "diffusion": "explicit_api"}
+        installed_hooks = []
+        # Optionally fuse vision rotary embeddings for VLM towers when available.
+        try:
+            import mlx.core as mx
+            import mlx_vlm.models.paddleocr_vl.vision as paddle_vision
+
+            orig_rope = getattr(paddle_vision, "apply_rotary_pos_emb_vision", None)
+            if callable(orig_rope) and not getattr(orig_rope, "_metal_compiled", False):
+                from mlx_vlm.models.rope_utils import rotate_half
+
+                @mx.compile
+                def _compiled_vision_rope(tensor, freqs):
+                    orig_dtype = tensor.dtype
+                    cos = mx.expand_dims(mx.tile(mx.expand_dims(mx.cos(freqs), axis=1), (1, 1, 2)), axis=0)
+                    sin = mx.expand_dims(mx.tile(mx.expand_dims(mx.sin(freqs), axis=1), (1, 1, 2)), axis=0)
+                    return ((tensor * cos) + (rotate_half(tensor) * sin)).astype(orig_dtype)
+
+                _compiled_vision_rope._metal_compiled = True
+                paddle_vision.apply_rotary_pos_emb_vision = _compiled_vision_rope
+                installed_hooks.append("paddleocr_vl_vision_rope_compiled")
+        except ImportError:
+            pass
+        return {
+            "runtime": "mlx",
+            "native": ["paged_attention", "normalization", "rope", "compiled_mlp"],
+            "mlx_hooks": installed_hooks,
+            "diffusion": "explicit_api",
+        }
     if runtime != "mps":
         raise ValueError(f"unsupported GPU runtime: {runtime}")
     from vllm_omni_metal.ops import aot_kernels

@@ -8,65 +8,76 @@
       "upstream": "http://127.0.0.1:9001",
       "ready_path": "/v1/models",
       "ready_model": "h2o-lightning-4b",
-      "path_upstreams": {"/v1/systemone": "http://127.0.0.1:9002", "/v1/decisions": "http://127.0.0.1:9002"},
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/h2o-lightning-shim/com.local.h2o-lightning-vllm.plist", "9001"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/h2o-lightning-shim/com.local.h2o-lightning-vllm.plist", "9001"]
+      "path_upstreams": {
+        "/v1/systemone": "http://127.0.0.1:9022",
+        "/v1/decisions": "http://127.0.0.1:9022",
+        "/v1/chat/completions": "http://127.0.0.1:9022",
+        "/v1/completions": "http://127.0.0.1:9022"
+      },
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/h2o-lightning-shim/com.local.h2o-lightning-vllm.plist", "9001", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/h2o-lightning-4b-gate"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/h2o-lightning-shim/com.local.h2o-lightning-vllm.plist", "9001", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/h2o-lightning-4b-gate"]
     },
     "higgs-audio-v3-tts-4b": {
       "mode": "dynamic",
       "idle_timeout": 900,
-      "request_timeout": 1800,
+      "request_timeout": 4200,
       "upstream": "http://127.0.0.1:9003",
+      "path_upstreams": {"/v1/audio/speech": "http://127.0.0.1:9014"},
       "ready_path": "/v1/models",
       "ready_model": "higgs-audio-v3-tts-4b",
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/higgs-tts-3/com.local.higgs-tts-3-metal.plist", "9003"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/higgs-tts-3/com.local.higgs-tts-3-metal.plist", "9003"]
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/higgs-tts-3/com.local.higgs-tts-3-metal.plist", "9003", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/higgs-tts-3-podcast"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/higgs-tts-3/com.local.higgs-tts-3-metal.plist", "9003", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/higgs-tts-3-podcast"]
     },
     "yue2-3b": {
       "mode": "dynamic",
       "idle_timeout": 600,
       "upstream": "http://127.0.0.1:9004",
+      "path_upstreams": {"/v1/audio/speech": "http://127.0.0.1:9015"},
       "ready_path": "/v1/models",
       "ready_model": "yue2-3b",
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/yue2-3b/com.local.yue2-3b-metal.plist", "9004"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/yue2-3b/com.local.yue2-3b-metal.plist", "9004"]
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/yue2-3b/com.local.yue2-3b-metal.plist", "9004", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/yue2-3b-gate"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/yue2-3b/com.local.yue2-3b-metal.plist", "9004", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/yue2-3b-gate"]
     },
     "moss-transcribe-diarize": {
       "mode": "dynamic",
       "idle_timeout": 900,
       "upstream": "http://127.0.0.1:9005",
+      "path_upstreams": {"/v1/audio/transcriptions": "http://127.0.0.1:9018"},
       "ready_path": "/v1/models",
       "ready_model": "moss-transcribe-diarize",
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/moss-transcribe-diarize/com.local.moss-transcribe-diarize-metal.plist", "9005"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/moss-transcribe-diarize/com.local.moss-transcribe-diarize-metal.plist", "9005"]
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/moss-transcribe-diarize/com.local.moss-transcribe-diarize-metal.plist", "9005", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/moss-transcribe-diarize-gate"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/moss-transcribe-diarize/com.local.moss-transcribe-diarize-metal.plist", "9005", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/moss-transcribe-diarize-gate"]
     },
     "paddleocr-vl-1.8": {
       "mode": "dynamic",
       "idle_timeout": 900,
       "upstream": "http://127.0.0.1:9006",
+      "path_upstreams": {"/v1/chat/completions": "http://127.0.0.1:9019"},
       "ready_path": "/v1/models",
       "ready_model": "paddleocr-vl-1.8",
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/paddleocr-vl/com.local.paddleocr-vl-metal.plist", "9006"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/paddleocr-vl/com.local.paddleocr-vl-metal.plist", "9006"]
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/paddleocr-vl/com.local.paddleocr-vl-metal.plist", "9006", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/paddleocr-vl-gate"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/paddleocr-vl/com.local.paddleocr-vl-metal.plist", "9006", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/paddleocr-vl-gate"]
     },
     "qwen-image-2.1-turbo": {
       "mode": "dynamic",
       "idle_timeout": 300,
       "upstream": "http://127.0.0.1:9007",
+      "path_upstreams": {"/v1/images/generations": "http://127.0.0.1:9017", "/v1/images/edits": "http://127.0.0.1:9017"},
       "ready_path": "/v1/models",
       "ready_model": "qwen-image-2.1-turbo",
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/qwen-image-2.1-turbo/com.local.qwen-image-2.1-turbo-metal.plist", "9007", "--min-free-gib", "36"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/qwen-image-2.1-turbo/com.local.qwen-image-2.1-turbo-metal.plist", "9007"]
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/qwen-image-2.1-turbo/com.local.qwen-image-2.1-turbo-metal.plist", "9007", "--min-free-gib", "36", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/qwen-image-2.1-turbo-gate"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/qwen-image-2.1-turbo/com.local.qwen-image-2.1-turbo-metal.plist", "9007", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/qwen-image-2.1-turbo-gate"]
     },
     "seedvr2": {
       "mode": "dynamic",
       "idle_timeout": 300,
       "startup_timeout": 1800,
       "upstream": "http://127.0.0.1:9008",
+      "path_upstreams": {"/v1/images/edits": "http://127.0.0.1:9016", "/v1/videos/sync": "http://127.0.0.1:9016"},
       "ready_path": "/v1/models",
       "ready_model": "seedvr2",
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/seedvr2/com.local.seedvr2-metal.plist", "9008", "--min-free-gib", "24"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/seedvr2/com.local.seedvr2-metal.plist", "9008"]
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/seedvr2/com.local.seedvr2-metal.plist", "9008", "--min-free-gib", "24", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/seedvr2-gate"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/seedvr2/com.local.seedvr2-metal.plist", "9008", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/seedvr2-gate"]
     },
     "wevisone-vl-4b": {
       "mode": "dynamic",
@@ -74,10 +85,11 @@
       "startup_timeout": 600,
       "request_timeout": 1800,
       "upstream": "http://127.0.0.1:9009",
+      "path_upstreams": {"/v1/chat/completions": "http://127.0.0.1:9020"},
       "ready_path": "/v1/models",
       "ready_model": "wevisone-vl-4b",
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/wevisone-vl-4b/com.local.wevisone-vl-4b-metal.plist", "9009"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/wevisone-vl-4b/com.local.wevisone-vl-4b-metal.plist", "9009"]
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/wevisone-vl-4b/com.local.wevisone-vl-4b-metal.plist", "9009", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/wevisone-vl-4b-gate"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/wevisone-vl-4b/com.local.wevisone-vl-4b-metal.plist", "9009", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/wevisone-vl-4b-gate"]
     },
     "minicpm5-15b-a2.5b": {
       "mode": "dynamic",
@@ -85,32 +97,35 @@
       "startup_timeout": 600,
       "request_timeout": 1800,
       "upstream": "http://127.0.0.1:9010",
+      "path_upstreams": {"/v1/chat/completions": "http://127.0.0.1:9021", "/v1/completions": "http://127.0.0.1:9021"},
       "ready_path": "/v1/models",
       "ready_model": "minicpm5-15b-a2.5b",
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/minicpm5-15b-a2.5b/com.local.minicpm5-15b-a2.5b-metal.plist", "9010", "--min-free-gib", "34"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/minicpm5-15b-a2.5b/com.local.minicpm5-15b-a2.5b-metal.plist", "9010"]
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/minicpm5-15b-a2.5b/com.local.minicpm5-15b-a2.5b-metal.plist", "9010", "--min-free-gib", "34", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/minicpm5-15b-a2.5b-gate"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/minicpm5-15b-a2.5b/com.local.minicpm5-15b-a2.5b-metal.plist", "9010", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/minicpm5-15b-a2.5b-gate"]
     },
     "vidu-s3-avatar-mini": {
       "mode": "dynamic",
       "idle_timeout": 300,
       "startup_timeout": 600,
-      "request_timeout": 3600,
+      "request_timeout": 4200,
       "upstream": "http://127.0.0.1:9011",
+      "path_upstreams": {"/v1/videos/sync": "http://127.0.0.1:9013", "/v1/videos/stream": "http://127.0.0.1:9013"},
       "ready_path": "/v1/models",
       "ready_model": "vidu-s3-avatar-mini",
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/vidu-s3-avatar-mini/com.local.vidu-s3-avatar-mini-metal.plist", "9011", "--min-free-gib", "28"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/vidu-s3-avatar-mini/com.local.vidu-s3-avatar-mini-metal.plist", "9011"]
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/vidu-s3-avatar-mini/com.local.vidu-s3-avatar-mini-metal.plist", "9011", "--min-free-gib", "28", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/vidu-s3-director"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/vidu-s3-avatar-mini/com.local.vidu-s3-avatar-mini-metal.plist", "9011", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/vidu-s3-director"]
     },
     "vidu-s3-editing-mini": {
       "mode": "dynamic",
       "idle_timeout": 300,
       "startup_timeout": 600,
-      "request_timeout": 3600,
+      "request_timeout": 4200,
       "upstream": "http://127.0.0.1:9012",
+      "path_upstreams": {"/v1/videos/sync": "http://127.0.0.1:9013", "/v1/videos/stream": "http://127.0.0.1:9013"},
       "ready_path": "/v1/models",
       "ready_model": "vidu-s3-editing-mini",
-      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/vidu-s3-editing-mini/com.local.vidu-s3-editing-mini-metal.plist", "9012", "--min-free-gib", "22"],
-      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/vidu-s3-editing-mini/com.local.vidu-s3-editing-mini-metal.plist", "9012"]
+      "start_command": ["python3", "lifecycle_launch.py", "start", "~/Library/Application Support/vidu-s3-editing-mini/com.local.vidu-s3-editing-mini-metal.plist", "9012", "--min-free-gib", "22", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/vidu-s3-director"],
+      "stop_command": ["python3", "lifecycle_launch.py", "stop", "~/Library/Application Support/vidu-s3-editing-mini/com.local.vidu-s3-editing-mini-metal.plist", "9012", "--sidecar-dir", "/Users/zhaodehua/Projects/metal-docker-compose/composes/vidu-s3-director"]
     }
   },
   "log_rotation": {
@@ -141,7 +156,25 @@
       "~/Library/Logs/vidu-s3-avatar-mini-metal.log",
       "~/Library/Logs/vidu-s3-avatar-mini-metal.error.log",
       "~/Library/Logs/vidu-s3-editing-mini-metal.log",
-      "~/Library/Logs/vidu-s3-editing-mini-metal.error.log"
+      "~/Library/Logs/vidu-s3-editing-mini-metal.error.log",
+      "~/Library/Logs/higgs-tts-3-podcast.log",
+      "~/Library/Logs/higgs-tts-3-podcast.error.log",
+      "~/Library/Logs/yue2-3b-gate.log",
+      "~/Library/Logs/yue2-3b-gate.error.log",
+      "~/Library/Logs/seedvr2-gate.log",
+      "~/Library/Logs/seedvr2-gate.error.log",
+      "~/Library/Logs/qwen-image-2.1-turbo-gate.log",
+      "~/Library/Logs/qwen-image-2.1-turbo-gate.error.log",
+      "~/Library/Logs/moss-transcribe-diarize-gate.log",
+      "~/Library/Logs/moss-transcribe-diarize-gate.error.log",
+      "~/Library/Logs/paddleocr-vl-gate.log",
+      "~/Library/Logs/paddleocr-vl-gate.error.log",
+      "~/Library/Logs/wevisone-vl-4b-gate.log",
+      "~/Library/Logs/wevisone-vl-4b-gate.error.log",
+      "~/Library/Logs/minicpm5-15b-a2.5b-gate.log",
+      "~/Library/Logs/minicpm5-15b-a2.5b-gate.error.log",
+      "~/Library/Logs/h2o-lightning-4b-gate.log",
+      "~/Library/Logs/h2o-lightning-4b-gate.error.log"
     ]
   }
 }

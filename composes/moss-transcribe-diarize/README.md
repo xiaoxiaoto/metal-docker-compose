@@ -10,7 +10,7 @@
 ANE 和 streaming 同样须显式选择各自 provider 并提供绝对路径 profile。没有完整真实任务批准时保持 off。
 
 参考 [官方模型卡](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) 与 `../higgs-tts-3/`。**不使用 vLLM-Omni，不自建 HTTP server。**
-根目录将本模型配置为 **dynamic，空闲300秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh moss` 或 `./start.sh dynamic` 在冷态调用本目录 `./start.sh --prepare-only` 准备私有环境和 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存及日志保留；参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
+根目录将本模型配置为 **dynamic，空闲900秒卸载**。根目录 `./start.sh` 在共享后端指纹未变时默认复用已验证环境并保留已有私有 overlay；仅在配置/依赖变化或加 `--rebuild` 时才安全停止所有依赖模型、删除历史共享环境和私有 overlay 并重建（停止失败不删除，构建失败不回退）。`./start.sh moss` 或 `./start.sh dynamic` 在冷态调用本目录 `./start.sh --prepare-only` 准备私有环境和 plist，首次推理才离线加载；运行中且版本一致的服务不中断。权重、下载缓存及日志保留；参数以本次设置为准。详见[根目录共享环境合同](../../README.md#共享环境复用与重建合同)。
 
 冷模型不在聚合模型列表中，单模型身份查询返回503且不唤醒；先查看根目录 `python3 -I runtime_mgmt/lifecycle_control.py status`，发送下文真实转写curl，推理完成后复查身份。冷请求另留最多600秒启动预算；不要旁路9005推理，否则无法获得请求保活保证。
 
@@ -21,7 +21,7 @@ vLLM 已实现 `MossTranscribeDiarizeForConditionalGeneration`：Whisper 音频 
 
 vLLM Metal 的 STT 路径则通过 MLX 执行模型，不直接运行 CUDA/PyTorch 模型类；当前上游 STT registry 只有 Whisper / Qwen3-ASR，不能因为 vLLM 注册了 MOSS 就直接加载它。另一方面，已安装的 `mlx-audio 0.6.10` 有完整 MOSS 模型实现，因此本目录只补上缺失的桥接：
 
-- `moss_metal.py`：进程内注册 MOSS STT constructor；保留 vLLM processor 产生的 mel、每 chunk 有效长度和 chunk 数量；复用 mlx-audio 的 encoder / adaptor / decoder，逐 chunk 编码。
+- `moss_metal.py`：进程内注册 MOSS STT constructor；保留 vLLM processor 产生的 mel、每 chunk 有效长度和 chunk 数量；复用 mlx-audio 的 encoder / adaptor / decoder，按最多 4 个等形 chunk 批量编码；在 `temperature=0` 且无惩罚/偏置/stop/logprobs 约束时启用无损贪心 N-gram 推测验证（通用采样仍保留 `STTSampling`）。
 - 复用原生 vLLM Metal `STTModelRunner`，不复制 scheduler、模型或服务器。请求级采样走 `STTSampling`，每次请求新建 decode cache；不伪造达到 token 预算后的 EOS。
 - Whisper / Qwen3-ASR 的原有请求提取路径保持不变。权重强制严格加载，缺失 tensor、量化权重、无效特征和 placeholder 数量不匹配都会拒绝。
 
@@ -58,7 +58,7 @@ curl -fsS 'http://127.0.0.1/v1/models?model=moss-transcribe-diarize'
 - 安装校验使用选定私有Python `-I`。MOSS走基础vllm-metal的MLX STT，不使用
   本插件执行层，不要求其量化API；与PaddleOCR/H2O等基础vLLM路由一样，
   不属于本次Omni DynamicEngine接入范围。不能用Omni入口接通冒充MOSS真实量化批准。
-- 插件限制为 `VLLM_PLUGINS=metal,moss_stt`，模型进程离线运行。使用单请求、8192 上下文、BF16，关闭 async scheduling、chunked prefill、prefix caching 与多模态处理器缓存（`--mm-processor-cache-gb 0`）；共享 Metal 补丁将 one-shot `STTModelRunner` 的 MLX buffer cache 限制为 256 MiB，并在每次请求后释放请求临时引用并回收缓存。
+- 插件限制为 `VLLM_PLUGINS=metal,moss_stt`，默认开启 `VLLM_METAL_COMPILED_MLP=1`，模型进程离线运行。使用单请求、8192 上下文、BF16，关闭 async scheduling、chunked prefill、prefix caching 与多模态处理器缓存（`--mm-processor-cache-gb 0`）；共享 Metal 补丁将 one-shot `STTModelRunner` 的 MLX buffer cache 限制为 256 MiB，并在每次请求后释放请求临时引用并回收缓存。
 - 本目录启停脚本只管理 MOSS，不要求 Docker，也不停止总代理。根目录重建共享后端时按公共策略安全停止所有依赖模型；有在途请求或停止失败时拒绝继续，不删除旧环境。
 - launchctl 工作目录位于 Application Support，避免 Documents 的 macOS 隐私权限问题。总代理配置和启停见根目录 `README.md`。
 

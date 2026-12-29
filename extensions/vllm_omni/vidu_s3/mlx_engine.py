@@ -28,6 +28,7 @@ from typing import Any
 
 import mlx.core as mx
 import numpy as np
+import psutil
 from safetensors import safe_open
 import torch
 from torch.nn import functional as F
@@ -76,7 +77,7 @@ def _load_shard_map(model_dir: Path) -> tuple[dict[str, Any], dict[str, Path]]:
 class _ShardReader:
     """Lazy safetensors shard opener with bounded handle count and explicit close()."""
 
-    def __init__(self, wmap: dict[str, Path], max_handles: int = 2) -> None:
+    def __init__(self, wmap: dict[str, Path], max_handles: int = 8) -> None:
         self._wmap = wmap
         self._max_handles = max_handles
         self._handles: OrderedDict[Path, Any] = OrderedDict()
@@ -227,8 +228,78 @@ def _rms_norm_no_w(x: mx.array) -> mx.array:
 
 
 @mx.compile
+def _rms_scale(x: mx.array, s: mx.array) -> mx.array:
+    return mx.fast.rms_norm(x.astype(mx.float32), None, 1e-6).astype(x.dtype) * s
+
+
+@mx.compile
+def _res_rms_gate(x: mx.array, branch: mx.array, g: mx.array) -> mx.array:
+    return x + mx.fast.rms_norm(branch.astype(mx.float32), None, 1e-6).astype(branch.dtype) * g
+
+
+@mx.compile
 def _rms_norm_w(x: mx.array, w: mx.array) -> mx.array:
     return mx.fast.rms_norm(x.astype(mx.float32), w.astype(mx.float32), 1e-6).astype(x.dtype)
+
+
+@mx.compile
+def _rms_w_rope3d_128(x: mx.array, w: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    x = mx.fast.rms_norm(x.astype(mx.float32), w.astype(mx.float32), 1e-6).astype(x.dtype)
+    c = cos[None, None, :, :]
+    s = sin[None, None, :, :]
+    xf = x.astype(mx.float32)
+    r0_1, r0_2 = xf[..., :16], xf[..., 16:32]
+    r1_1, r1_2 = xf[..., 32:56], xf[..., 56:80]
+    r2_1, r2_2 = xf[..., 80:104], xf[..., 104:128]
+    c0, c1, c2 = c[..., :16], c[..., 16:40], c[..., 40:]
+    s0, s1, s2 = s[..., :16], s[..., 16:40], s[..., 40:]
+    return mx.concatenate(
+        [
+            r0_1 * c0 - r0_2 * s0,
+            r0_2 * c0 + r0_1 * s0,
+            r1_1 * c1 - r1_2 * s1,
+            r1_2 * c1 + r1_1 * s1,
+            r2_1 * c2 - r2_2 * s2,
+            r2_2 * c2 + r2_1 * s2,
+        ],
+        axis=-1,
+    ).astype(x.dtype)
+
+
+@mx.compile
+def _rms_w_rope3d_128_batched(x: mx.array, w: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    x = mx.fast.rms_norm(x.astype(mx.float32), w.astype(mx.float32), 1e-6).astype(x.dtype)
+    c = cos[:, None, :, :]
+    s = sin[:, None, :, :]
+    xf = x.astype(mx.float32)
+    r0_1, r0_2 = xf[..., :16], xf[..., 16:32]
+    r1_1, r1_2 = xf[..., 32:56], xf[..., 56:80]
+    r2_1, r2_2 = xf[..., 80:104], xf[..., 104:128]
+    c0, c1, c2 = c[..., :16], c[..., 16:40], c[..., 40:]
+    s0, s1, s2 = s[..., :16], s[..., 16:40], s[..., 40:]
+    return mx.concatenate(
+        [
+            r0_1 * c0 - r0_2 * s0,
+            r0_2 * c0 + r0_1 * s0,
+            r1_1 * c1 - r1_2 * s1,
+            r1_2 * c1 + r1_1 * s1,
+            r2_1 * c2 - r2_2 * s2,
+            r2_2 * c2 + r2_1 * s2,
+        ],
+        axis=-1,
+    ).astype(x.dtype)
+
+
+@mx.compile
+def _rope1d_full_lp(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    half = x.shape[-1] // 2
+    c = cos.astype(mx.float32)[None, None, :, :]
+    s = sin.astype(mx.float32)[None, None, :, :]
+    xf = x.astype(mx.float32)
+    x1, x2 = xf[..., :half], xf[..., half:]
+    r1 = ((x1 * c).astype(x.dtype).astype(mx.float32) + (-x2 * s).astype(x.dtype).astype(mx.float32)).astype(x.dtype).astype(mx.float32)
+    r2 = ((x2 * c).astype(x.dtype).astype(mx.float32) + (x1 * s).astype(x.dtype).astype(mx.float32)).astype(x.dtype).astype(mx.float32)
+    return mx.concatenate([r1, r2], axis=-1).astype(x.dtype)
 
 
 @mx.compile
@@ -415,6 +486,8 @@ class ViduS3AvatarMLXBackbone:
         self.rope_interp = float(self.config["rope_interpolate_factor"])
         self.sdpa_scale = 1.0 / math.sqrt(self.head_dim)
         self._caption_kv_cache: OrderedDict[str, list[tuple[mx.array, mx.array]]] = OrderedDict()
+        self._static_cond_cache: OrderedDict[tuple[str, ...], list[tuple[mx.array, mx.array, mx.array, mx.array]]] = OrderedDict()
+        self._src_kv_cache: tuple[str, list[tuple[mx.array, mx.array]]] | None = None
 
         reader = _ShardReader(self.wmap)
         try:
@@ -482,6 +555,7 @@ class ViduS3AvatarMLXBackbone:
 
         gc.collect()
         mx.clear_cache()
+        mx.set_cache_limit(1024 * 1024 * 1024)
         mx.synchronize()
         self.reset()
 
@@ -575,7 +649,7 @@ class ViduS3AvatarMLXBackbone:
         for i, b in enumerate(self.blocks):
             cap_k, cap_v = caption_kv[i]
             aas, ag, ams, amg = b["a_mod"]
-            aqkv = _linear(_rms_norm_no_w(a_tok) * aas, b["a_qkv"]).reshape(cnt_a, self.heads, 3, self.head_dim)
+            aqkv = _linear(_rms_scale(a_tok, aas), b["a_qkv"]).reshape(cnt_a, self.heads, 3, self.head_dim)
             aqkv = mx.transpose(aqkv, (2, 1, 0, 3))
             aq, ak, av = aqkv[0:1], aqkv[1:2], mx.contiguous(aqkv[2:3])
             aq = _rms_norm_w(aq, b["a_q_norm"])
@@ -595,9 +669,9 @@ class ViduS3AvatarMLXBackbone:
                 av_all = mx.concatenate([av, cap_v], axis=2)
             a_att = mx.fast.scaled_dot_product_attention(aq, ak_all, av_all, scale=self.sdpa_scale)
             a_out = _linear(mx.transpose(a_att[0], (1, 0, 2)).reshape(cnt_a, self.hidden), b["a_proj"])
-            a_tok = a_tok + _rms_norm_no_w(a_out) * ag
-            a_m = _swiglu(_linear(_rms_norm_no_w(a_tok) * ams, b["a_fc1"]))
-            a_tok = a_tok + _rms_norm_no_w(_linear(a_m, b["a_fc2"])) * amg
+            a_tok = _res_rms_gate(a_tok, a_out, ag)
+            a_m = _swiglu(_linear(_rms_scale(a_tok, ams), b["a_fc1"]))
+            a_tok = _res_rms_gate(a_tok, _linear(a_m, b["a_fc2"]), amg)
 
             if hist_frames and h_rope is not None:
                 hvk = mx.concatenate([ck[0][i] for ck in self.video_cache], axis=2)
@@ -625,16 +699,26 @@ class ViduS3AvatarMLXBackbone:
                     continue
                 v_start = v
                 sc, gt, msc, mgt = b["x_mods"][step_idx]
-                qkv = _linear(_rms_norm_no_w(v) * sc, b["x_qkv"]).reshape(n_v, self.heads, 3, self.head_dim)
+                qkv = _linear(_rms_scale(v, sc), b["x_qkv"]).reshape(n_v, self.heads, 3, self.head_dim)
                 qkv = mx.transpose(qkv, (2, 1, 0, 3))
                 q, k, val = qkv[0:1], qkv[1:2], mx.contiguous(qkv[2:3])
-                q = _rms_norm_w(q, b["q_norm"])
-                k = _rms_norm_w(k, b["k_norm"])
-                if write:
-                    saved_k.append(k)
-                    saved_v.append(val)
-                q = _apply_rope_3d_hnd(q, v_cos, v_sin, v_widths) + b["r0"]
-                k = _apply_rope_3d_hnd(k, v_cos, v_sin, v_widths) + b["r0"]
+                if self.head_dim == 128 and v_widths == (32, 48, 48):
+                    if write:
+                        k_norm = _rms_norm_w(k, b["k_norm"])
+                        saved_k.append(k_norm)
+                        saved_v.append(val)
+                        k = _apply_rope_3d_hnd(k_norm, v_cos, v_sin, v_widths) + b["r0"]
+                    else:
+                        k = _rms_w_rope3d_128(k, b["k_norm"], v_cos, v_sin) + b["r0"]
+                    q = _rms_w_rope3d_128(q, b["q_norm"], v_cos, v_sin) + b["r0"]
+                else:
+                    q = _rms_norm_w(q, b["q_norm"])
+                    k = _rms_norm_w(k, b["k_norm"])
+                    if write:
+                        saved_k.append(k)
+                        saved_v.append(val)
+                    q = _apply_rope_3d_hnd(q, v_cos, v_sin, v_widths) + b["r0"]
+                    k = _apply_rope_3d_hnd(k, v_cos, v_sin, v_widths) + b["r0"]
                 if static_k_pre[i] is not None:
                     all_k = mx.concatenate([static_k_pre[i], k, static_k_post[i]], axis=2)
                     all_v = mx.concatenate([static_v_pre[i], val, static_v_post[i]], axis=2)
@@ -643,9 +727,9 @@ class ViduS3AvatarMLXBackbone:
                     all_v = mx.concatenate([val, static_v_post[i]], axis=2)
                 att = mx.fast.scaled_dot_product_attention(q, all_k, all_v, scale=self.sdpa_scale)
                 out = _linear(mx.transpose(att[0], (1, 0, 2)).reshape(n_v, self.hidden), b["x_proj"])
-                v = v + _rms_norm_no_w(out) * gt
-                m = _swiglu(_linear(_rms_norm_no_w(v) * msc, b["x_fc1"]))
-                v = v + _rms_norm_no_w(_linear(m, b["x_fc2"])) * mgt
+                v = _res_rms_gate(v, out, gt)
+                m = _swiglu(_linear(_rms_scale(v, msc), b["x_fc1"]))
+                v = _res_rms_gate(v, _linear(m, b["x_fc2"]), mgt)
                 if teacache and i < teacache_layers and not use_teacache:
                     prev_deltas[i] = v - v_start
             out_v = mx.matmul(_rms_norm_no_w(v) * self.final_scales[step_idx], self.final_w.T) + self.final_b
@@ -692,7 +776,6 @@ class ViduS3AvatarMLXBackbone:
         self.chunk_index = chunk + 1
 
         out_np = np.array(video.astype(mx.float32)).reshape(frames, h, w, self.video_ch).transpose(3, 0, 1, 2)[None]
-        mx.clear_cache()
         return torch.from_numpy(out_np.copy())
 
     def release(self) -> None:
@@ -729,6 +812,8 @@ class ViduS3EditingMLXBackbone:
         self.video_ch = int(self.config["video_channels"])
         self.sdpa_scale = 1.0 / math.sqrt(self.head_dim)
         self._caption_kv_cache: OrderedDict[str, list[tuple[mx.array, mx.array]]] = OrderedDict()
+        self._static_cond_cache: OrderedDict[tuple[str, ...], list[tuple[mx.array, mx.array, mx.array, mx.array]]] = OrderedDict()
+        self._src_kv_cache: tuple[str, list[tuple[mx.array, mx.array]]] | None = None
 
         reader = _ShardReader(self.wmap)
         try:
@@ -785,6 +870,7 @@ class ViduS3EditingMLXBackbone:
 
         gc.collect()
         mx.clear_cache()
+        mx.set_cache_limit(1024 * 1024 * 1024)
         mx.synchronize()
         self.reset()
 
@@ -822,7 +908,13 @@ class ViduS3EditingMLXBackbone:
         references: Sequence[torch.Tensor],
         caption_hidden: torch.Tensor,
     ) -> list[tuple[mx.array, mx.array, mx.array, mx.array]]:
-        """Run exact Editing static prefill using cached/streamed caption KV and MLX GPU reference branch."""
+        """Run exact Editing static prefill using bounded LRU cache for repeated prompt+ref pairs."""
+        cond_key = (_prompt_key(caption_hidden), *(_prompt_key(r) for r in references))
+        cached_cond = self._static_cond_cache.get(cond_key)
+        if cached_cond is not None:
+            self._static_cond_cache.move_to_end(cond_key)
+            return cached_cond
+
         caption_kv = self.get_caption_kv(caption_hidden)
         ref_grids = [tuple(r.shape[2:]) for r in references]
         ref_rope = _make_video_rope(ref_grids, 0, self.head_dim, mode="pow", pinned=len(references) > 1)
@@ -838,26 +930,80 @@ class ViduS3EditingMLXBackbone:
             ck_mx, cv_mx = caption_kv[i]
             rs, rg, rms, rmg = b["x_mods"][0]
             n_ref = ref_mx.shape[0]
-            rqkv = _linear(_rms_norm_no_w(ref_mx) * rs, b["x_qkv"]).reshape(n_ref, self.heads, 3, self.head_dim)
+            rqkv = _linear(_rms_scale(ref_mx, rs), b["x_qkv"]).reshape(n_ref, self.heads, 3, self.head_dim)
             rqkv = mx.transpose(rqkv, (2, 1, 0, 3))
             rq, rk, rv = rqkv[0:1], rqkv[1:2], mx.contiguous(rqkv[2:3])
-            rq = _apply_rope_3d_hnd(_rms_norm_w(rq, b["q_norm"]), ref_rope[0], ref_rope[1], ref_rope[2])
-            rk = _apply_rope_3d_hnd(_rms_norm_w(rk, b["k_norm"]), ref_rope[0], ref_rope[1], ref_rope[2])
-            rq = _apply_rope_1d_hnd(rq, ref_seg[0], ref_seg[1], ref_seg[2], low_precision=True)
-            rk = _apply_rope_1d_hnd(rk, ref_seg[0], ref_seg[1], ref_seg[2], low_precision=True)
+            if self.head_dim == 128 and ref_rope[2] == (32, 48, 48):
+                rq = _rope1d_full_lp(_rms_w_rope3d_128(rq, b["q_norm"], ref_rope[0], ref_rope[1]), ref_seg[0], ref_seg[1])
+                rk = _rope1d_full_lp(_rms_w_rope3d_128(rk, b["k_norm"], ref_rope[0], ref_rope[1]), ref_seg[0], ref_seg[1])
+            else:
+                rq = _apply_rope_3d_hnd(_rms_norm_w(rq, b["q_norm"]), ref_rope[0], ref_rope[1], ref_rope[2])
+                rk = _apply_rope_3d_hnd(_rms_norm_w(rk, b["k_norm"]), ref_rope[0], ref_rope[1], ref_rope[2])
+                rq = _apply_rope_1d_hnd(rq, ref_seg[0], ref_seg[1], ref_seg[2], low_precision=True)
+                rk = _apply_rope_1d_hnd(rk, ref_seg[0], ref_seg[1], ref_seg[2], low_precision=True)
 
             all_k = mx.concatenate([rk, ck_mx], axis=2)
             all_v = mx.concatenate([rv, cv_mx], axis=2)
             r_att = mx.fast.scaled_dot_product_attention(rq, all_k, all_v, scale=self.sdpa_scale)
             r_out = _linear(mx.transpose(r_att[0], (1, 0, 2)).reshape(n_ref, self.hidden), b["x_proj"])
-            ref_mx = ref_mx + _rms_norm_no_w(r_out) * rg
-            r_m = _swiglu(_linear(_rms_norm_no_w(ref_mx) * rms, b["x_fc1"]))
-            ref_mx = ref_mx + _rms_norm_no_w(_linear(r_m, b["x_fc2"])) * rmg
+            ref_mx = _res_rms_gate(ref_mx, r_out, rg)
+            r_m = _swiglu(_linear(_rms_scale(ref_mx, rms), b["x_fc1"]))
+            ref_mx = _res_rms_gate(ref_mx, _linear(r_m, b["x_fc2"]), rmg)
             mx.eval(ref_mx, rk, rv)
             conditions.append((rk, rv, ck_mx, cv_mx))
 
-        mx.clear_cache()
+        self._static_cond_cache[cond_key] = conditions
+        while len(self._static_cond_cache) > 2:
+            self._static_cond_cache.popitem(last=False)
         return conditions
+
+    def precompute_source_kv(self, source_latent: torch.Tensor) -> list[tuple[mx.array, mx.array]]:
+        """Batch-compute 24-layer source-stream (nk, nv) for short Editing clips (C <= 16)."""
+        src_frames, height, width = source_latent.shape[2:]
+        n_v = height * width
+        max_len = self.sink_chunks + self.window_chunks
+        cos_list, sin_list = [], []
+        for c in range(src_frames):
+            cs, sn, widths = _make_video_rope([(1, height, width)], min(c, max_len), self.head_dim, mode="pow")
+            cos_list.append(cs)
+            sin_list.append(sn)
+        cos_all = mx.stack(cos_list, axis=0)
+        sin_all = mx.stack(sin_list, axis=0)
+        src_seg = _make_temp_rope(1, 1, self.head_dim, mode="pow", dtype=self.dtype)
+
+        chunks_np = [source_latent[0, :, c].flatten(1).T.float().numpy() for c in range(src_frames)]
+        src_all = mx.array(np.concatenate(chunks_np, axis=0)).astype(self.dtype)
+        src_all = _rms_norm_no_w(mx.matmul(src_all, self.patch_w.T) + self.patch_b) * self.patch_norm
+        mx.eval(src_all, cos_all, sin_all)
+
+        layers_kv: list[tuple[mx.array, mx.array]] = []
+        for b in self.blocks:
+            ns, ng, nms, nmg = b["x_mods"][0]
+            nqkv = _linear(_rms_scale(src_all, ns), b["x_qkv"]).reshape(src_frames, n_v, self.heads, 3, self.head_dim)
+            nqkv = mx.transpose(nqkv, (3, 0, 2, 1, 4))
+            nq, nk, nv = nqkv[0], nqkv[1], mx.contiguous(nqkv[2])
+            if self.head_dim == 128 and widths == (32, 48, 48):
+                nq = _rms_w_rope3d_128_batched(nq, b["q_norm"], cos_all, sin_all)
+                nk = _rms_w_rope3d_128_batched(nk, b["k_norm"], cos_all, sin_all)
+                nq = _rope1d_full_lp(nq, src_seg[0], src_seg[1])
+                nk = _rope1d_full_lp(nk, src_seg[0], src_seg[1])
+            else:
+                nq = mx.concatenate(
+                    [_apply_rope_1d_hnd(_apply_rope_3d_hnd(_rms_norm_w(nq[c:c+1], b["q_norm"]), cos_all[c], sin_all[c], widths), src_seg[0], src_seg[1], src_seg[2], low_precision=True) for c in range(src_frames)],
+                    axis=0,
+                )
+                nk = mx.concatenate(
+                    [_apply_rope_1d_hnd(_apply_rope_3d_hnd(_rms_norm_w(nk[c:c+1], b["k_norm"]), cos_all[c], sin_all[c], widths), src_seg[0], src_seg[1], src_seg[2], low_precision=True) for c in range(src_frames)],
+                    axis=0,
+                )
+            s_att = mx.fast.scaled_dot_product_attention(nq, nk, nv, scale=self.sdpa_scale)
+            s_out = _linear(mx.transpose(s_att, (0, 2, 1, 3)).reshape(src_frames * n_v, self.hidden), b["x_proj"])
+            src_all = _res_rms_gate(src_all, s_out, ng)
+            s_mlp = _linear(_swiglu(_linear(_rms_scale(src_all, nms), b["x_fc1"])), b["x_fc2"])
+            src_all = _res_rms_gate(src_all, s_mlp, nmg)
+            mx.eval(src_all, nk, nv)
+            layers_kv.append((nk, nv))
+        return layers_kv
 
     def infer_chunk(
         self,
@@ -891,6 +1037,10 @@ class ViduS3EditingMLXBackbone:
             self.generator = torch.Generator(device="cpu").manual_seed(seed)
             self.grid = grid
             self.static_conditions = self._prefill_static(reference_latents, caption_hidden)
+            if 1 <= src_frames <= 16 and psutil.virtual_memory().available >= 12 * 1024**3:
+                src_key = _prompt_key(source_latent)
+                if self._src_kv_cache is None or self._src_kv_cache[0] != src_key:
+                    self._src_kv_cache = (src_key, self.precompute_source_kv(source_latent))
         else:
             if self.generator is None or grid != self.grid:
                 raise RuntimeError("Editing MLX backbone requires prefill with matching spatial size")
@@ -904,6 +1054,12 @@ class ViduS3EditingMLXBackbone:
             else None
         )
         src_seg = _make_temp_rope(1, 1, self.head_dim, mode="pow", dtype=self.dtype)
+        use_cached_src = (
+            self._src_kv_cache is not None
+            and idx_src < self._src_kv_cache[1][0][0].shape[0]
+            and len(cache) == min(chunk, self.sink_chunks + self.window_chunks)
+        )
+        cached_src_layers = self._src_kv_cache[1] if use_cached_src else None
 
         # Precompute history + static reference/caption KV ONCE per chunk.
         static_k: list[mx.array] = []
@@ -923,57 +1079,120 @@ class ViduS3EditingMLXBackbone:
             static_v.append(mx.concatenate(vs, axis=2))
         mx.eval(static_k, static_v)
 
-        src_emb = _rms_norm_no_w(mx.matmul(src_tok, self.patch_w.T) + self.patch_b) * self.patch_norm
+        src_emb = None if cached_src_layers is not None else (
+            _rms_norm_no_w(mx.matmul(src_tok, self.patch_w.T) + self.patch_b) * self.patch_norm
+        )
         vid_t = torch.randn((n_v, self.video_ch), generator=self.generator, device="cpu", dtype=torch.float32)
         video_f32 = mx.array(vid_t.numpy())
         cache_sink = chunk < self.sink_chunks
 
         current_kv: list[tuple[mx.array, mx.array]] = []
+        # Exact src-stream caching across Euler steps: nk, nv are invariant to tgt/step_i.
+        src_step_kv: list[tuple[mx.array, mx.array]] = []
+        use_fast_128 = self.head_dim == 128 and pos_video[2] == (32, 48, 48)
 
         for pos_i, (step_i, s, t) in enumerate(schedule):
             is_last = pos_i == len(schedule) - 1
             write = is_last
 
             tgt = _rms_norm_no_w(mx.matmul(video_f32.astype(self.dtype), self.patch_w.T) + self.patch_b) * self.patch_norm
-            src = src_emb
+            src = src_emb if pos_i == 0 else None
             saved: list[tuple[mx.array, mx.array]] = []
             for i, b in enumerate(self.blocks):
                 xs, xg, xms, xmg = b["x_mods"][step_i]
                 ns, ng, nms, nmg = b["x_mods"][0]
+                if cached_src_layers is not None:
+                    nk = cached_src_layers[i][0][idx_src : idx_src + 1]
+                    nv = cached_src_layers[i][1][idx_src : idx_src + 1]
+                    xqkv = _linear(_rms_scale(tgt, xs), b["x_qkv"]).reshape(n_v, self.heads, 3, self.head_dim)
+                    xqkv = mx.transpose(xqkv, (2, 1, 0, 3))
+                    xq, xk_raw, xv = xqkv[0:1], xqkv[1:2], mx.contiguous(xqkv[2:3])
+                    if use_fast_128:
+                        xq = _rms_w_rope3d_128(xq, b["q_norm"], pos_video[0], pos_video[1])
+                        xk_norm = _rms_norm_w(xk_raw, b["k_norm"])
+                        xk_rot = _apply_rope_3d_hnd(xk_norm, pos_video[0], pos_video[1], pos_video[2])
+                    else:
+                        xq = _apply_rope_3d_hnd(_rms_norm_w(xq, b["q_norm"]), pos_video[0], pos_video[1], pos_video[2])
+                        xk_norm = _rms_norm_w(xk_raw, b["k_norm"])
+                        xk_rot = _apply_rope_3d_hnd(xk_norm, pos_video[0], pos_video[1], pos_video[2])
+                    if write:
+                        saved.append((xk_rot, xv) if cache_sink else (xk_norm, xv))
+                    all_k = mx.concatenate([static_k[i], xk_rot, nk], axis=2)
+                    all_v = mx.concatenate([static_v[i], xv, nv], axis=2)
+                    t_att = mx.fast.scaled_dot_product_attention(xq, all_k, all_v, scale=self.sdpa_scale)
+                    t_out = _linear(mx.transpose(t_att[0], (1, 0, 2)).reshape(n_v, self.hidden), b["x_proj"])
+                    tgt = _res_rms_gate(tgt, t_out, xg)
+                    t_mlp = _linear(_swiglu(_linear(_rms_scale(tgt, xms), b["x_fc1"])), b["x_fc2"])
+                    tgt = _res_rms_gate(tgt, t_mlp, xmg)
+                elif pos_i == 0:
+                    assert src is not None
+                    # Batch tgt + src projections on step 0 and cache src (nk, nv) for step 1.
+                    comb_qkv_in = mx.concatenate([_rms_scale(tgt, xs), _rms_scale(src, ns)], axis=0)
+                    qkv_both = _linear(comb_qkv_in, b["x_qkv"])
+                    xqkv = mx.transpose(qkv_both[:n_v].reshape(n_v, self.heads, 3, self.head_dim), (2, 1, 0, 3))
+                    nqkv = mx.transpose(qkv_both[n_v:].reshape(n_v, self.heads, 3, self.head_dim), (2, 1, 0, 3))
+                    xq, xk_raw, xv = xqkv[0:1], xqkv[1:2], mx.contiguous(xqkv[2:3])
+                    nq, nk, nv = nqkv[0:1], nqkv[1:2], mx.contiguous(nqkv[2:3])
+                    if use_fast_128:
+                        xq = _rms_w_rope3d_128(xq, b["q_norm"], pos_video[0], pos_video[1])
+                        xk_norm = _rms_norm_w(xk_raw, b["k_norm"])
+                        xk_rot = _apply_rope_3d_hnd(xk_norm, pos_video[0], pos_video[1], pos_video[2])
+                        nq = _rope1d_full_lp(_rms_w_rope3d_128(nq, b["q_norm"], pos_video[0], pos_video[1]), src_seg[0], src_seg[1])
+                        nk = _rope1d_full_lp(_rms_w_rope3d_128(nk, b["k_norm"], pos_video[0], pos_video[1]), src_seg[0], src_seg[1])
+                    else:
+                        xq = _apply_rope_3d_hnd(_rms_norm_w(xq, b["q_norm"]), pos_video[0], pos_video[1], pos_video[2])
+                        xk_norm = _rms_norm_w(xk_raw, b["k_norm"])
+                        xk_rot = _apply_rope_3d_hnd(xk_norm, pos_video[0], pos_video[1], pos_video[2])
+                        nq = _apply_rope_1d_hnd(_apply_rope_3d_hnd(_rms_norm_w(nq, b["q_norm"]), pos_video[0], pos_video[1], pos_video[2]), src_seg[0], src_seg[1], src_seg[2], low_precision=True)
+                        nk = _apply_rope_1d_hnd(_apply_rope_3d_hnd(_rms_norm_w(nk, b["k_norm"]), pos_video[0], pos_video[1], pos_video[2]), src_seg[0], src_seg[1], src_seg[2], low_precision=True)
+                    src_step_kv.append((nk, nv))
+                    if write:
+                        saved.append((xk_rot, xv) if cache_sink else (xk_norm, xv))
 
-                xqkv = _linear(_rms_norm_no_w(tgt) * xs, b["x_qkv"]).reshape(n_v, self.heads, 3, self.head_dim)
-                xqkv = mx.transpose(xqkv, (2, 1, 0, 3))
-                xq, xk_raw, xv = xqkv[0:1], xqkv[1:2], mx.contiguous(xqkv[2:3])
-                xq = _rms_norm_w(xq, b["q_norm"])
-                xk_norm = _rms_norm_w(xk_raw, b["k_norm"])
-                xq = _apply_rope_3d_hnd(xq, pos_video[0], pos_video[1], pos_video[2])
-                xk_rot = _apply_rope_3d_hnd(xk_norm, pos_video[0], pos_video[1], pos_video[2])
-                cur_pair = (xk_rot, xv) if cache_sink else (xk_norm, xv)
-                if write:
-                    saved.append(cur_pair)
-
-                nqkv = _linear(_rms_norm_no_w(src) * ns, b["x_qkv"]).reshape(n_v, self.heads, 3, self.head_dim)
-                nqkv = mx.transpose(nqkv, (2, 1, 0, 3))
-                nq, nk, nv = nqkv[0:1], nqkv[1:2], nqkv[2:3]
-                nq = _apply_rope_3d_hnd(_rms_norm_w(nq, b["q_norm"]), pos_video[0], pos_video[1], pos_video[2])
-                nk = _apply_rope_3d_hnd(_rms_norm_w(nk, b["k_norm"]), pos_video[0], pos_video[1], pos_video[2])
-                nq = _apply_rope_1d_hnd(nq, src_seg[0], src_seg[1], src_seg[2], low_precision=True)
-                nk = _apply_rope_1d_hnd(nk, src_seg[0], src_seg[1], src_seg[2], low_precision=True)
-
-                all_k = mx.concatenate([static_k[i], xk_rot, nk], axis=2)
-                all_v = mx.concatenate([static_v[i], xv, nv], axis=2)
-                t_att = mx.fast.scaled_dot_product_attention(xq, all_k, all_v, scale=self.sdpa_scale)
-                s_att = mx.fast.scaled_dot_product_attention(nq, nk, nv, scale=self.sdpa_scale)
-                t_out = _linear(mx.transpose(t_att[0], (1, 0, 2)).reshape(n_v, self.hidden), b["x_proj"])
-                s_out = _linear(mx.transpose(s_att[0], (1, 0, 2)).reshape(n_v, self.hidden), b["x_proj"])
-                tgt = tgt + _rms_norm_no_w(t_out) * xg
-                src = src + _rms_norm_no_w(s_out) * ng
-
-                combined = mx.concatenate([_rms_norm_no_w(tgt) * xms, _rms_norm_no_w(src) * nms], axis=0)
-                mlp_out = _linear(_swiglu(_linear(combined, b["x_fc1"])), b["x_fc2"])
-                t_mlp, s_mlp = mlp_out[:n_v], mlp_out[n_v:]
-                tgt = tgt + _rms_norm_no_w(t_mlp) * xmg
-                src = src + _rms_norm_no_w(s_mlp) * nmg
+                    all_k = mx.concatenate([static_k[i], xk_rot, nk], axis=2)
+                    all_v = mx.concatenate([static_v[i], xv, nv], axis=2)
+                    t_att = mx.fast.scaled_dot_product_attention(xq, all_k, all_v, scale=self.sdpa_scale)
+                    s_att = mx.fast.scaled_dot_product_attention(nq, nk, nv, scale=self.sdpa_scale)
+                    att_both = mx.concatenate(
+                        [
+                            mx.transpose(t_att[0], (1, 0, 2)).reshape(n_v, self.hidden),
+                            mx.transpose(s_att[0], (1, 0, 2)).reshape(n_v, self.hidden),
+                        ],
+                        axis=0,
+                    )
+                    out_both = _linear(att_both, b["x_proj"])
+                    tgt = _res_rms_gate(tgt, out_both[:n_v], xg)
+                    src = _res_rms_gate(src, out_both[n_v:], ng)
+                    if i < self.depth - 1:
+                        comb = mx.concatenate([_rms_scale(tgt, xms), _rms_scale(src, nms)], axis=0)
+                        mlp_out = _linear(_swiglu(_linear(comb, b["x_fc1"])), b["x_fc2"])
+                        tgt = _res_rms_gate(tgt, mlp_out[:n_v], xmg)
+                        src = _res_rms_gate(src, mlp_out[n_v:], nmg)
+                    else:
+                        t_mlp = _linear(_swiglu(_linear(_rms_scale(tgt, xms), b["x_fc1"])), b["x_fc2"])
+                        tgt = _res_rms_gate(tgt, t_mlp, xmg)
+                else:
+                    nk, nv = src_step_kv[i]
+                    xqkv = _linear(_rms_scale(tgt, xs), b["x_qkv"]).reshape(n_v, self.heads, 3, self.head_dim)
+                    xqkv = mx.transpose(xqkv, (2, 1, 0, 3))
+                    xq, xk_raw, xv = xqkv[0:1], xqkv[1:2], mx.contiguous(xqkv[2:3])
+                    if use_fast_128:
+                        xq = _rms_w_rope3d_128(xq, b["q_norm"], pos_video[0], pos_video[1])
+                        xk_norm = _rms_norm_w(xk_raw, b["k_norm"])
+                        xk_rot = _apply_rope_3d_hnd(xk_norm, pos_video[0], pos_video[1], pos_video[2])
+                    else:
+                        xq = _apply_rope_3d_hnd(_rms_norm_w(xq, b["q_norm"]), pos_video[0], pos_video[1], pos_video[2])
+                        xk_norm = _rms_norm_w(xk_raw, b["k_norm"])
+                        xk_rot = _apply_rope_3d_hnd(xk_norm, pos_video[0], pos_video[1], pos_video[2])
+                    if write:
+                        saved.append((xk_rot, xv) if cache_sink else (xk_norm, xv))
+                    all_k = mx.concatenate([static_k[i], xk_rot, nk], axis=2)
+                    all_v = mx.concatenate([static_v[i], xv, nv], axis=2)
+                    t_att = mx.fast.scaled_dot_product_attention(xq, all_k, all_v, scale=self.sdpa_scale)
+                    t_out = _linear(mx.transpose(t_att[0], (1, 0, 2)).reshape(n_v, self.hidden), b["x_proj"])
+                    tgt = _res_rms_gate(tgt, t_out, xg)
+                    t_mlp = _linear(_swiglu(_linear(_rms_scale(tgt, xms), b["x_fc1"])), b["x_fc2"])
+                    tgt = _res_rms_gate(tgt, t_mlp, xmg)
 
             vel = mx.matmul(_rms_norm_no_w(tgt) * self.final_scales[step_i], self.final_w.T) + self.final_b
             video_f32 = video_f32 + vel.astype(mx.float32) * (s - t)
@@ -990,12 +1209,13 @@ class ViduS3EditingMLXBackbone:
         self.chunk_index = chunk + 1
 
         out_np = np.array(video_f32).T.reshape(1, self.video_ch, 1, height, width)
-        mx.clear_cache()
         return torch.from_numpy(out_np.copy())
 
     def release(self) -> None:
         self.blocks.clear()
         self._caption_kv_cache.clear()
+        self._static_cond_cache.clear()
+        self._src_kv_cache = None
         self.reset()
         gc.collect()
         mx.clear_cache()

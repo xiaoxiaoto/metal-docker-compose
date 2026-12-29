@@ -1,5 +1,6 @@
 """vLLM worker RPCs for the fixed WeVisOne decoder."""
 
+from collections import OrderedDict
 import hashlib
 import os
 from importlib.metadata import version
@@ -10,7 +11,7 @@ import mlx.core as mx
 import torch
 from transformers import AutoProcessor
 
-from .pixel import decode, pixel_fusion_forward
+from .pixel import _Capture, _hash_mx_vision, decode, pixel_fusion_forward
 from .upstream.config import Qwen3VLSegConfig
 from .upstream.decoder import build_mask_decoder_from_qwen
 
@@ -77,6 +78,53 @@ class PixelWorkerExtension:
         decoder.pixel_fusion.forward = MethodType(pixel_fusion_forward, decoder.pixel_fusion)
         decoder.to(device="mps", dtype=torch.float32).eval()
         torch.mps.synchronize()
+        # Install a 2-entry ViT feature cache so pixel capture reuses create_chat_completion's ViT pass.
+        tower = model.vision_tower
+        if getattr(tower, "_wevisone_vit_cache", None) is None:
+            base_cls = type(tower)
+
+            class _CachingVisionTower(base_cls):
+                def __call__(self, hidden_states, grid_thw, **kwargs):
+                    single = (
+                        grid_thw.ndim == 2
+                        and tuple(grid_thw.shape) == (1, 3)
+                        and int(grid_thw[0, 0]) == 1
+                    )
+                    if not single:
+                        self._wevisone_last_maps = None
+                        return super().__call__(hidden_states, grid_thw, **kwargs)
+                    cache = self._wevisone_vit_cache
+                    key = _hash_mx_vision(hidden_states, grid_thw)
+                    cached = cache.get(key)
+                    if cached is not None:
+                        cache.move_to_end(key)
+                        out_h, ds_list, raw_maps = cached
+                        self._wevisone_last_maps = raw_maps
+                        return out_h, ds_list
+                    orig_list = self.deepstack_merger_list
+                    orig_final = self.merger
+                    captured = [None] * 4
+                    try:
+                        self.deepstack_merger_list = [_Capture(m, captured, i) for i, m in enumerate(orig_list)]
+                        self.merger = _Capture(orig_final, captured, 3)
+                        out_h, ds_list = super().__call__(hidden_states, grid_thw, **kwargs)
+                    finally:
+                        self.deepstack_merger_list = orig_list
+                        self.merger = orig_final
+                    if all(x is not None for x in captured):
+                        mx.eval(out_h, *ds_list, *captured)
+                        cache[key] = (out_h, ds_list, list(captured))
+                        cache.move_to_end(key)
+                        while len(cache) > 2:
+                            cache.popitem(last=False)
+                        self._wevisone_last_maps = list(captured)
+                    else:
+                        self._wevisone_last_maps = None
+                    return out_h, ds_list
+
+            object.__setattr__(tower, "_wevisone_vit_cache", OrderedDict())
+            object.__setattr__(tower, "_wevisone_last_maps", None)
+            tower.__class__ = _CachingVisionTower
         self._wevisone_processor = processor
         self._wevisone_obj_id = obj_id
         self._wevisone_cnn_size = int(cfg.cnn_image_size)

@@ -238,7 +238,37 @@ def main():
     parser.add_argument(
         "--min-free-gib", type=float, default=16, help="冷启动最低保守空闲内存，默认 16 GiB"
     )
+    parser.add_argument(
+        "--sidecar-dir", default="", help="可选：与主模型同生命周期的 Sidecar 目录（含 start.sh / stop.sh）"
+    )
     args = parser.parse_args()
+    sidecar_dir = None
+    if args.sidecar_dir:
+        candidate = Path(args.sidecar_dir).expanduser()
+        if not candidate.is_absolute() or candidate.is_symlink() or not candidate.is_dir():
+            raise LaunchError("sidecar-dir 必须是存在的绝对目录路径")
+        sidecar_dir = candidate.resolve(strict=True)
+
+    def run_sidecar(script_name: str, extra_args: tuple[str, ...] = ()) -> None:
+        if sidecar_dir is None:
+            return
+        script = sidecar_dir / script_name
+        if not script.is_file() or not os.access(script, os.X_OK):
+            raise LaunchError(f"缺少可执行 Sidecar 脚本：{script_name}")
+        env = dict(os.environ)
+        extra_paths = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = f"{extra_paths}:{env['PATH']}" if env.get("PATH") else extra_paths
+        proc = subprocess.run(
+            [str(script), *extra_args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60.0,
+            check=False,
+            env=env,
+        )
+        if proc.returncode != 0:
+            raise LaunchError(f"Sidecar {script_name} 执行失败（exit {proc.returncode}）")
+
     try:
         if sys.platform != "darwin":
             raise LaunchError("此适配器仅支持 macOS launchctl GUI 用户任务")
@@ -249,7 +279,11 @@ def main():
         path, label = validate_plist(args.plist_path)
         service = f"gui/{os.getuid()}/{label}"
         if args.action == "stop":
-            stop(service, path, args.port)
+            try:
+                stop(service, path, args.port)
+            finally:
+                if sidecar_dir is not None:
+                    run_sidecar("stop.sh", ("--if-unused",))
         elif args.action == "start":
             if registration(service) is not None:
                 raise LaunchError("任务已经注册；拒绝接管或重启已有任务")
@@ -267,6 +301,12 @@ def main():
                 raise
             if result.returncode != 0:
                 raise LaunchError("launchctl bootstrap 失败；未接管已有任务")
+            if sidecar_dir is not None:
+                try:
+                    run_sidecar("start.sh", ("--no-build",))
+                except LaunchError:
+                    stop(service, path, args.port)
+                    raise
         print(f"{args.action} 完成：{label}")
         return 0
     except (LaunchError, OSError) as exc:

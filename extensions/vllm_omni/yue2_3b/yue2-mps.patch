@@ -2,7 +2,65 @@ diff --git a/vllm_omni/model_executor/models/yue2/yue2.py b/vllm_omni/model_exec
 index dbf10bc..340d73d 100644
 --- a/vllm_omni/model_executor/models/yue2/yue2.py
 +++ b/vllm_omni/model_executor/models/yue2/yue2.py
-@@ -666,7 +666,12 @@ class CachedNAR:
+@@ -430,20 +430,39 @@ def _apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torc
+ 
+ def _rms(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+     # Same arithmetic as _RMSNorm.forward.
++    if x.device.type == "mps":
++        from vllm_omni_metal.ops import aot_kernels
++
++        if aot_kernels.supports_rms_norm(x, weight):
++            return aot_kernels.rms_norm(x, weight, eps)
+     return x * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps).to(x.dtype) * weight
+ 
+ 
+ def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+     """_apply_rotary for [T, heads, dim] with [T, dim/2] cos/sin."""
+     return _apply_rotary(x, cos[:, None, :], sin[:, None, :])
+ 
+ 
+ def _nar_pre_attention(x, w_norm, w_qkv, w_q_norm, w_k_norm, cos, sin, eps: float, heads: int, kv_heads: int):
+     """input norm -> fused q/k/v projection -> q/k norm -> RoPE, for [T, hidden]."""
+     tokens = x.shape[0]
+     head_dim = w_q_norm.shape[0]
+     qkv = F.linear(_rms(x, w_norm, eps), w_qkv)
+     q, k, v = qkv.split([heads * head_dim, kv_heads * head_dim, kv_heads * head_dim], dim=-1)
++    if qkv.device.type == "mps":
++        from vllm_omni_metal.ops import aot_kernels
++
++        q4 = q.reshape(1, tokens, heads, head_dim)
++        k4 = k.contiguous().reshape(1, tokens, kv_heads, head_dim)
++        cos_f = cos.float().contiguous()
++        sin_f = sin.float().contiguous()
++        if aot_kernels.supports_neox_qk_rms_norm_rotary_strided(
++            q4, k4, w_q_norm, w_k_norm, cos_f, sin_f, query_eps=eps, key_eps=eps, apply_norm=True
++        ):
++            qo, ko = aot_kernels.neox_qk_rms_norm_rotary_strided(
++                q4, k4, w_q_norm, w_k_norm, cos_f, sin_f, query_eps=eps, key_eps=eps, apply_norm=True
++            )
++            return qo[0], ko[0], v.reshape(tokens, kv_heads, head_dim)
+     q = _rope(_rms(q.reshape(tokens, heads, head_dim), w_q_norm, eps), cos, sin)
+     k = _rope(_rms(k.reshape(tokens, kv_heads, head_dim), w_k_norm, eps), cos, sin)
+     return q, k, v.reshape(tokens, kv_heads, head_dim)
+@@ -469,9 +488,17 @@ def _nar_post_attention(x, attn, w_o, w_norm, w_gate_up, w_down, eps: float):
+     """o_proj + residual -> pre-MLP norm -> fused gate/up SiLU MLP + residual."""
+     x = x + F.linear(attn.flatten(1), w_o)
+     gate_up = F.linear(_rms(x, w_norm, eps), w_gate_up)
+     if _USE_FLASHINFER_SILU and gate_up.is_cuda and gate_up.dtype == torch.bfloat16:
+         activated = _flashinfer_silu_and_mul(gate_up)
++    elif gate_up.device.type == "mps":
++        from vllm_omni_metal.ops import aot_kernels
++
++        if aot_kernels.supports_silu(gate_up):
++            activated = aot_kernels.silu_and_mul(gate_up)
++        else:
++            gate, up = gate_up.chunk(2, dim=-1)
++            activated = F.silu(gate) * up
+     else:
+         gate, up = gate_up.chunk(2, dim=-1)
+         activated = F.silu(gate) * up
+     return x + F.linear(activated, w_down)
+@@ -666,7 +693,12 @@ class CachedNAR:
                  bounds_q=self.bounds_q,
                  bounds_k=self.bounds_k,
              )
@@ -16,7 +74,34 @@ index dbf10bc..340d73d 100644
          return model.llm2vae(model.model.norm(x[None]))[0, 1:-1]
  
      def solve_iter(self, steps: int = 32) -> Iterator[None]:
-@@ -1983,6 +1988,7 @@ class Yue2ForCausalLM(nn.Module):
+@@ -901,11 +933,26 @@ class SnakeBeta(nn.Module):
+         self.no_div_by_zero = 0.000000001
+ 
+     def forward(self, x):
++        if not self.training and x.device.type == "mps" and x.dtype == torch.float32:
++            from vllm_omni_metal.ops import aot_kernels
++
++            cache = getattr(self, "_metal_snake_cache", None)
++            ver = (self.alpha.data_ptr(), self.beta.data_ptr(), None if self.alpha.is_inference() else self.alpha._version, None if self.beta.is_inference() else self.beta._version, self.alpha.device)
++            if cache is None or cache[0] != ver:
++                a = torch.exp(self.alpha.detach()) if self.alpha_logscale else self.alpha.detach()
++                b = torch.exp(self.beta.detach()) if self.alpha_logscale else self.beta.detach()
++                a_exp = a.float().contiguous()
++                inv_b = (1.0 / (b.float() + self.no_div_by_zero)).contiguous()
++                cache = (ver, a_exp, inv_b)
++                object.__setattr__(self, "_metal_snake_cache", cache)
++            x_c = x if x.is_contiguous() else x.contiguous()
++            if aot_kernels.supports_snake_beta(x_c, cache[1], cache[2]):
++                return aot_kernels.snake_beta(x_c, cache[1], cache[2])
+         alpha = self.alpha.unsqueeze(0).unsqueeze(-1)
+         beta = self.beta.unsqueeze(0).unsqueeze(-1)
+         if self.alpha_logscale:
+             alpha = torch.exp(alpha)
+             beta = torch.exp(beta)
+         if x.is_cuda and not self.training:
+             return _snake_kernel()(x, alpha, beta)
+         return snake_beta(x, alpha, beta)
+@@ -1983,6 +2030,7 @@ class Yue2ForCausalLM(nn.Module):
          self._timestep_shift = float(getattr(config, "timestep_shift", 1.0))
          # Fused NAR projection weights (fuse_nar_projections); see nar_weights.
          self.nar_fused: list[tuple[torch.Tensor, ...]] | None = None
@@ -24,7 +109,7 @@ index dbf10bc..340d73d 100644
          self._vae: YuE2VAE | None = None
          self._vae_device: torch.device | None = None
  
-@@ -1994,7 +2000,7 @@ class Yue2ForCausalLM(nn.Module):
+@@ -1994,7 +2042,7 @@ class Yue2ForCausalLM(nn.Module):
          self._last_mm: dict[str, Any] | None = None  # current step's make_omni_output payload
          # Tokens drawn by the last sample() call, still on their way to the
          # host: (copy-done event, pinned [2, rows] ids/flags, states).
@@ -33,7 +118,7 @@ index dbf10bc..340d73d 100644
          self._pinned: torch.Tensor | None = None
          self._stage: torch.Tensor | None = None
          self._logits: torch.Tensor | None = None  # semantic-only logits buffer
-@@ -2039,6 +2045,27 @@ class Yue2ForCausalLM(nn.Module):
+@@ -2039,6 +2087,27 @@ class Yue2ForCausalLM(nn.Module):
              self.nar_fused = fuse_nar_projections(self.nar_layers)
          return self.nar_fused
  
@@ -61,7 +146,7 @@ index dbf10bc..340d73d 100644
      def rotary(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
          return self.rotary_emb(positions)
  
-@@ -2114,8 +2141,8 @@ class Yue2ForCausalLM(nn.Module):
+@@ -2114,8 +2183,8 @@ class Yue2ForCausalLM(nn.Module):
  
      def _decode_latents(self, latents: torch.Tensor) -> torch.Tensor:
          """[frames, 64] FP32 CPU latents -> channels-first stereo [2, samples]."""
@@ -72,7 +157,7 @@ index dbf10bc..340d73d 100644
          z = latents.T.unsqueeze(0)  # [1, 64, T]
          with torch.inference_mode():
              audio = model.decode_tiled(
-@@ -2143,12 +2170,13 @@ class Yue2ForCausalLM(nn.Module):
+@@ -2143,12 +2212,13 @@ class Yue2ForCausalLM(nn.Module):
          loader = AutoWeightsLoader(self)
          loaded = loader.load_weights(iter(ar_pairs))
          self.nar_fused = fuse_nar_projections(self.nar_layers)
@@ -88,7 +173,7 @@ index dbf10bc..340d73d 100644
          self._warm_up_synthesis()
          self._warm_up_sampler()
          # The NAR/projection modules were populated by hand above;
-@@ -2270,7 +2298,7 @@ class Yue2ForCausalLM(nn.Module):
+@@ -2270,7 +2340,7 @@ class Yue2ForCausalLM(nn.Module):
                  max_hold_steps=int(args.get(KEY_MAX_HOLD_STEPS, 0) or 0),
              )
              device = input_ids.device
@@ -97,7 +182,7 @@ index dbf10bc..340d73d 100644
              generator.manual_seed(constants.seed)
              self._states[req_id] = _RequestState(
                  request_id=req_id,
-@@ -2426,7 +2454,7 @@ class Yue2ForCausalLM(nn.Module):
+@@ -2426,7 +2496,7 @@ class Yue2ForCausalLM(nn.Module):
                  flat += cols + [vocab.num_cols] * (width - len(cols))
              plans.append((vocab, (temperature, top_p, top_k, penalty), members, base, width, any(block)))
          if self._stage is None or self._stage.numel() < len(flat):
@@ -106,7 +191,7 @@ index dbf10bc..340d73d 100644
          self._stage[: len(flat)].copy_(torch.as_tensor(flat))
          staged = self._stage[: len(flat)].to(logits.device, non_blocking=True)
  
-@@ -2474,12 +2502,14 @@ class Yue2ForCausalLM(nn.Module):
+@@ -2474,12 +2544,14 @@ class Yue2ForCausalLM(nn.Module):
              token_ids.view(-1).index_copy_(0, index, out)
  
          if self._pinned is None or self._pinned.shape[1] < count:
@@ -126,7 +211,7 @@ index dbf10bc..340d73d 100644
          self._pending = (event, host, states)
          return SamplerOutput(sampled_token_ids=token_ids, logprobs_tensors=None)
  
-@@ -2605,7 +2635,8 @@ class Yue2ForCausalLM(nn.Module):
+@@ -2605,7 +2677,8 @@ class Yue2ForCausalLM(nn.Module):
              return
          event, host, states = self._pending
          self._pending = None

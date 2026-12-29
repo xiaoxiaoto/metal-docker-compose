@@ -88,6 +88,7 @@ config = {
         'PATH': f'{Path(cli).parent}:{brew_bin}:/usr/bin:/bin:/usr/sbin:/sbin',
         'PYTHONUNBUFFERED': '1', 'OMP_NUM_THREADS': '2',
         'VLLM_WORKER_MULTIPROC_METHOD': 'spawn', 'VLLM_PLUGINS': 'metal,moss_stt',
+        'VLLM_METAL_COMPILED_MLP': '1',
         'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
         **runpy.run_path(str(Path.cwd().parents[1] / 'common_env' / 'prepare_optimizations.py'))[
             'optimization_environment'](),
