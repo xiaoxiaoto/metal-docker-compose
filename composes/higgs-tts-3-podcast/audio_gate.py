@@ -59,6 +59,9 @@ GATES = {
     "max_sil_plain_s": 1.15,
     "max_sil_pause_s": 1.35,
     "max_sil_long_pause_s": 1.85,
+    "max_dead_air_pct": 25.0,
+    "max_dc_offset": 0.02,
+    "max_sub75_pct": 25.0,
     "max_local_buzz_pct": 25.0,
     "max_sustained_hf_ms": 500.0,
     "max_head_rms_jump_db": 5.5,
@@ -93,7 +96,7 @@ class GateReport:
     def header_summary(self) -> str:
         keys = (
             "dur", "rms_db", "lufs", "tp_db", "clip_pct", "click", "rolloff_hz",
-            "lead_sil", "max_sil", "buzz_pct",
+            "lead_sil", "max_sil", "dead_air_pct", "buzz_pct",
             "head_jump", "timbre_sim", "sim_o", "spk_sim", "utmos", "f0_st",
             "syl_rate", "cer", "del_rate", "ins_rate", "asr_rep", "word_splits", "mis_phrasing",
         )
@@ -262,6 +265,257 @@ def spectral_rolloff_hz(x: np.ndarray, sr: int, pct: float = 0.95) -> float | No
     return float(np.percentile(rolloffs, 90)) if len(rolloffs) >= 4 else None
 
 
+def highpass_filter(x: np.ndarray, sr: int, cutoff_hz: float = 75.0) -> np.ndarray:
+    """Apply a 2nd-order Butterworth high-pass filter (default 75 Hz) in pure numpy to remove rumble/DC."""
+    if len(x) < 16 or sr <= 0 or cutoff_hz <= 0.0 or cutoff_hz >= sr * 0.45:
+        return x.astype(np.float32, copy=True)
+    k = np.tan(np.pi * cutoff_hz / float(sr))
+    q = np.sqrt(0.5)  # 2nd-order Butterworth
+    a0 = 1.0 + k / q + k * k
+    b = np.array([1.0, -2.0, 1.0], dtype=np.float64) / a0
+    a = np.array([1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0], dtype=np.float64)
+    pad = min(4096, max(512, int(sr * 0.1)))
+    n_fft = 1 << int(np.ceil(np.log2(len(x) + pad)))
+    w = 2.0 * np.pi * np.fft.rfftfreq(n_fft, d=1.0)
+    z1 = np.exp(-1j * w)
+    z2 = z1 * z1
+    h = (b[0] + b[1] * z1 + b[2] * z2) / (a[0] + a[1] * z1 + a[2] * z2)
+    y = np.fft.irfft(np.fft.rfft(x.astype(np.float64), n=n_fft) * h, n=n_fft)[: len(x)]
+    return y.astype(np.float32)
+
+
+def _sub_band_energy_pct(x: np.ndarray, sr: int, cutoff_hz: float = 75.0) -> float:
+    """Return percentage of total signal energy below ``cutoff_hz`` (rumble/DC check)."""
+    if len(x) < 64 or sr <= 0:
+        return 0.0
+    x0 = x.astype(np.float64) - float(np.mean(x))
+    n_fft = min(65536, 1 << int(np.ceil(np.log2(len(x0)))))
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    power = np.abs(np.fft.rfft(x0[:n_fft], n=n_fft)) ** 2
+    total = float(power.sum())
+    if total <= 1e-12:
+        return 0.0
+    return 100.0 * float(power[freqs < cutoff_hz].sum()) / total
+
+
+try:
+    import av
+
+    HAS_AV = True
+except ImportError:  # pragma: no cover
+    HAS_AV = False
+
+
+def apply_atempo(samples: np.ndarray, sr: int, tempo: float) -> np.ndarray:
+    """Pitch-preserving time-stretch via in-process PyAV ``atempo`` filter (0.8..1.5)."""
+    if not HAS_AV or len(samples) < 64 or abs(tempo - 1.0) < 1e-3:
+        return samples
+    clamped = float(min(1.5, max(0.8, tempo)))
+    graph = av.filter.Graph()
+    src = graph.add_abuffer(sample_rate=sr, format="fltp", layout="mono")
+    flt = graph.add("atempo", f"{clamped:.4f}")
+    sink = graph.add("abuffersink")
+    src.link_to(flt)
+    flt.link_to(sink)
+    graph.configure()
+    frame = av.AudioFrame.from_ndarray(
+        np.ascontiguousarray(samples, dtype=np.float32)[None, :],
+        format="fltp",
+        layout="mono",
+    )
+    frame.sample_rate = sr
+    frame.pts = 0
+    src.push(frame)
+    src.push(None)
+    chunks: list[np.ndarray] = []
+    while True:
+        try:
+            chunks.append(sink.pull().to_ndarray()[0])
+        except av.error.EOFError:
+            break
+    if not chunks:
+        return samples
+    return np.concatenate(chunks).astype(np.float32, copy=False)
+
+
+def apply_deesser(x: np.ndarray, sr: int, *, low_hz: float = 6000.0, high_hz: float = 9000.0, thresh_db: float = -12.0, ratio: float = 2.0) -> np.ndarray:
+    """Subtle 6-9 kHz dynamic de-esser in pure numpy (only tames harsh sibilant spikes; preserves air)."""
+    if len(x) < 64 or sr <= 18000:
+        return x.astype(np.float32, copy=True)
+    xf = x.astype(np.float64)
+    n_fft = 1 << int(np.ceil(np.log2(len(xf))))
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    # Smooth cosine-tapered bandpass mask for 5-8.5 kHz sibilance band
+    mask = np.zeros_like(freqs)
+    in_band = (freqs >= low_hz) & (freqs <= high_hz)
+    mask[in_band] = 1.0
+    taper = 400.0
+    lo_ramp = (freqs >= low_hz - taper) & (freqs < low_hz)
+    hi_ramp = (freqs > high_hz) & (freqs <= high_hz + taper)
+    mask[lo_ramp] = 0.5 * (1.0 - np.cos(np.pi * (freqs[lo_ramp] - (low_hz - taper)) / taper))
+    mask[hi_ramp] = 0.5 * (1.0 + np.cos(np.pi * (freqs[hi_ramp] - high_hz) / taper))
+
+    sib = np.fft.irfft(np.fft.rfft(xf, n=n_fft) * mask, n=n_fft)[: len(xf)]
+    # 10ms sliding RMS envelope of sibilance band
+    win = max(1, int(sr * 0.010))
+    sq = sib * sib
+    csum = np.concatenate(([0.0], np.cumsum(sq)))
+    env = np.sqrt(np.maximum(0.0, (csum[win:] - csum[:-win]) / win) + 1e-12)
+    env = np.pad(env, (win // 2, len(xf) - len(env) - win // 2), mode="edge")
+    env_db = 20.0 * np.log10(env + 1e-12)
+    over_db = np.maximum(0.0, env_db - thresh_db)
+    # Cap attenuation at 3.5 dB so natural consonants and air stay crisp
+    atten_db = np.minimum(3.5, over_db * (1.0 - 1.0 / max(ratio, 1.0)))
+    gain = 10.0 ** (-atten_db / 20.0)
+    out = xf - sib * (1.0 - gain)
+    return out.astype(np.float32)
+
+
+def polish_audio(
+    raw: bytes,
+    text: str,
+    *,
+    max_pause_s: float = 0.20,
+    keep_edge_s: float = 0.10,
+    xfade_ms: float = 15.0,
+    highpass_hz: float = 75.0,
+    tempo: float = 1.07,
+    deesser: bool = False,
+) -> tuple[bytes, dict[str, float], list[tuple[float, float, float]]]:
+    """Deterministic post-gate audio polish: 75 Hz high-pass + gentle de-esser + 0.20s breath-preserving pause trim + 1.07x atempo.
+
+    For every internal silence gap exceeding ``max_pause_s`` (default 0.20s), preserves
+    ``keep_edge_s`` (0.10s) of natural tail/breath on both sides and splices the cut with a
+    centered ``xfade_ms`` (15ms) equal-power cosine crossfade so the kept pause stays exactly
+    ``2 * keep_edge_s`` with zero click/phase-jump artifacts. Optionally applies pitch-preserving
+    PyAV ``atempo`` (default 1.07x; skipped for ``<|style:singing|>``).
+    """
+    try:
+        x, sr, channels, _ = decode_wav(raw)
+    except (wave.Error, EOFError, ValueError):
+        return raw, {"trimmed_s": 0.0, "cuts": 0.0, "hp_hz": 0.0, "tempo": 1.0}, []
+    if sr != GATES["sample_rate"] or channels != GATES["channels"] or len(x) < int(sr * 0.4) or not np.isfinite(x).all():
+        return raw, {"trimmed_s": 0.0, "cuts": 0.0, "hp_hz": 0.0, "tempo": 1.0}, []
+
+    y = highpass_filter(x, sr, cutoff_hz=highpass_hz) if highpass_hz > 0.0 else x.copy()
+    if deesser and "<|style:singing|>" not in text:
+        y = apply_deesser(y, sr)
+    cut_map: list[tuple[float, float, float]] = []
+
+    skip_trim = "<|style:singing|>" in text or "<|prosody:long_pause|>" in text
+    eff_max_pause = 0.45 if "<|prosody:pause|>" in text else max_pause_s
+    if not skip_trim and eff_max_pause >= 2.0 * keep_edge_s - 1e-6:
+        hop_s = 0.02
+        db = _frame_db(y, sr, frame_ms=20.0)
+        threshold = max(-50.0, float(np.percentile(db, 95)) - 35.0)
+        voiced = db > threshold
+        idx = np.flatnonzero(voiced)
+        if len(idx) > 1:
+            hop = max(1, int(sr * hop_s))
+            keep_n = int(round(keep_edge_s * sr))
+            xfade_n = max(2, int(round(xfade_ms * sr / 1000.0)))
+            half_xf = xfade_n // 2
+            rest_xf = xfade_n - half_xf
+            pieces: list[np.ndarray] = []
+            cursor = 0
+            # Locate internal silence runs strictly between voiced speech frames.
+            for g_i in range(len(idx) - 1):
+                gap_frames = int(idx[g_i + 1] - idx[g_i] - 1)
+                gap_s = gap_frames * hop_s
+                if gap_s <= eff_max_pause:
+                    continue
+                sil_start = int((idx[g_i] + 1) * hop)
+                sil_end = int(idx[g_i + 1] * hop)
+                cut_start = sil_start + keep_n
+                cut_end = sil_end - keep_n
+                if cut_end <= cut_start:
+                    continue
+                # Center the 15ms crossfade around the splice boundary so total kept pause == 0.20s
+                # and removed duration matches (cut_end - cut_start) / sr to the exact sample.
+                left_end = min(len(y), cut_start + half_xf)
+                right_start = max(0, cut_end - rest_xf)
+                if left_end <= cursor or right_start <= left_end - xfade_n:
+                    continue
+                pieces.append(y[cursor:left_end])
+                removed_s = (cut_end - cut_start) / float(sr)
+                cut_map.append((cut_start / float(sr), cut_end / float(sr), removed_s))
+                cursor = right_start
+            if cut_map:
+                pieces.append(y[cursor:])
+                # Stitch pieces with equal-power cosine/sine crossfade at each cut boundary.
+                stitched = pieces[0]
+                for nxt in pieces[1:]:
+                    xf = min(xfade_n, len(stitched) // 4, len(nxt) // 4)
+                    if xf > 1:
+                        t = np.linspace(0.0, np.pi / 2.0, xf, dtype=np.float32)
+                        blended = stitched[-xf:] * np.cos(t) + nxt[:xf] * np.sin(t)
+                        stitched = np.concatenate([stitched[:-xf], blended, nxt[xf:]])
+                    else:
+                        stitched = np.concatenate([stitched, nxt])
+                y = stitched
+
+    applied_tempo = 1.0
+    if abs(tempo - 1.0) >= 1e-3 and "<|style:singing|>" not in text and HAS_AV:
+        y = apply_atempo(y, sr, tempo)
+        applied_tempo = float(min(1.5, max(0.8, tempo)))
+
+    # Headroom guard (-0.5 dBFS) and safety check: never introduce a click artifact.
+    peak = float(np.max(np.abs(y))) if len(y) else 0.0
+    if peak > 0.944:
+        y = y * (0.944 / peak)
+    if not np.isfinite(y).all() or detect_click_discontinuity(y, sr) > GATES["max_click_step"]:
+        return raw, {"trimmed_s": 0.0, "cuts": 0.0, "hp_hz": 0.0, "tempo": 1.0}, []
+
+    trimmed_s = sum(r for _, _, r in cut_map)
+    return encode_wav_mono16(y, sr), {
+        "trimmed_s": trimmed_s,
+        "cuts": float(len(cut_map)),
+        "hp_hz": highpass_hz,
+        "tempo": applied_tempo,
+    }, cut_map
+
+
+def remap_timestamps(
+    word_timestamps: object,
+    cut_map: list[tuple[float, float, float]],
+    *,
+    offset_s: float = 0.0,
+    tempo: float = 1.0,
+) -> object:
+    """Piecewise monotonic timestamp remapping after warmup trim and pause compression (<10ms drift)."""
+    if not isinstance(word_timestamps, list) or (not cut_map and offset_s == 0.0 and tempo == 1.0):
+        return word_timestamps
+    inv_tempo = 1.0 / max(tempo, 1e-6)
+
+    def _map_t(t_val: float) -> float:
+        t = max(0.0, t_val - offset_s)
+        removed = 0.0
+        for c_start, c_end, c_rem in cut_map:
+            if t >= c_end:
+                removed += c_rem
+            elif t > c_start:
+                removed += (t - c_start)
+                break
+            else:
+                break
+        return round(max(0.0, (t - removed) * inv_tempo), 4)
+
+    out: list[object] = []
+    for item in word_timestamps:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        entry = dict(item)
+        if isinstance(entry.get("start"), (int, float)) and not isinstance(entry.get("start"), bool):
+            entry["start"] = _map_t(float(entry["start"]))
+        if isinstance(entry.get("end"), (int, float)) and not isinstance(entry.get("end"), bool):
+            entry["end"] = _map_t(float(entry["end"]))
+            if isinstance(entry.get("start"), float) and entry["end"] < entry["start"]:
+                entry["end"] = entry["start"]
+        out.append(entry)
+    return out
+
+
 def _buzz_metrics(x: np.ndarray, sr: int) -> tuple[float, float]:
     """Measure sustained HF distortion without tripping on normal unvoiced Mandarin sibilants.
 
@@ -385,8 +639,8 @@ _DEFAULT_MODELS_DIR = Path.home() / "Library" / "Application Support" / "higgs-t
 
 
 def _ort_provider_mode() -> str:
-    raw = os.environ.get("HIGGS_PODCAST_ORT_PROVIDER", "coreml").strip().lower()
-    return raw if raw in ("coreml", "cpu") else "coreml"
+    raw = os.environ.get("HIGGS_PODCAST_ORT_PROVIDER", "cpu").strip().lower()
+    return raw if raw in ("coreml", "cpu") else "cpu"
 
 
 def _build_ort_session(path: Path):
@@ -647,6 +901,10 @@ def signal_metrics(raw: bytes, text: str) -> tuple[dict[str, float], list[str]]:
             reasons.append("lufs_too_low")
         elif lufs > GATES["max_lufs"]:
             reasons.append("lufs_too_high")
+        dc_offset = abs(float(np.mean(x)))
+        sub75_pct = _sub_band_energy_pct(x, sr, 75.0)
+        if dc_offset > GATES["max_dc_offset"] or sub75_pct > GATES["max_sub75_pct"]:
+            reasons.append("low_freq_rumble")
         rolloff = spectral_rolloff_hz(x, sr)
         if rolloff is not None:
             metrics["rolloff_hz"] = rolloff
@@ -663,10 +921,24 @@ def signal_metrics(raw: bytes, text: str) -> tuple[dict[str, float], list[str]]:
         reasons.append("stalled_start")
     idx = np.flatnonzero(voiced)
     max_sil = 0.0
+    excess_dead_s = 0.0
     if len(idx) > 1:
         gaps = np.diff(idx) - 1
         max_sil = float(gaps.max()) * 0.02
+        # Total dead-air ratio across all internal pauses exceeding 0.25s (excess above 0.20s breath).
+        gap_secs = gaps.astype(np.float64) * 0.02
+        excess_dead_s = float(np.sum(np.maximum(0.0, gap_secs[gap_secs > 0.25] - 0.20)))
     metrics["max_sil"] = max_sil
+    dead_air_pct = 100.0 * excess_dead_s / max(duration, 0.1)
+    metrics["dead_air_pct"] = dead_air_pct
+    if (
+        not is_special_style
+        and not is_slow
+        and "<|prosody:long_pause|>" not in text
+        and duration >= 4.0
+        and dead_air_pct > GATES["max_dead_air_pct"]
+    ):
+        reasons.append("excess_dead_air")
     limit = GATES["max_sil_plain_s"]
     if "<|prosody:long_pause|>" in text:
         limit = GATES["max_sil_long_pause_s"]

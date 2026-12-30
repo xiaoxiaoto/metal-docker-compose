@@ -115,13 +115,16 @@ class FrontendResult:
         return f"applied;changes={len(self.changes)};kinds={'+'.join(kinds) or 'none'}"
 
 
-def _protect_tokens(text: str, changes: list[str]) -> tuple[str, list[str]]:
+def _protect_tokens(text: str, changes: list[str], *, neutral_style: bool = False) -> tuple[str, list[str]]:
     tokens: list[str] = []
 
     def repl(match: re.Match[str]) -> str:
         tag = match.group(1).strip()
         if tag not in OFFICIAL_TAGS:
             changes.append(f"drop_unofficial_tag:{tag}")
+            return ""
+        if neutral_style and (tag.startswith("emotion:") or tag == "prosody:expressive_high"):
+            changes.append(f"drop_emotion_style:{tag}")
             return ""
         tokens.append(tag)
         return PLACEHOLDER.format(_idx_to_alpha(len(tokens) - 1))
@@ -330,10 +333,56 @@ def strip_tokens(text: str) -> str:
     return PLACEHOLDER_RE.sub("", TOKEN_RE.sub("", text)).strip()
 
 
-def preprocess(text: str) -> FrontendResult:
+def _smooth_choppy_periods(text: str, changes: list[str], *, max_short_chars: int = 12, max_run_chars: int = 32) -> str:
+    """Replace consecutive short-clause periods with commas to eliminate choppy broadcast cadence.
+
+    Only smooths consecutive short Chinese clauses (<= ``max_short_chars`` spoken chars each)
+    within the same continuous span (never across question/exclamation marks or control tags),
+    stopping once the smoothed clause run reaches ``max_run_chars``.
+    """
+    if text.count("。") < 2:
+        return text
+
+    def _spoken_len(seg: str) -> int:
+        return len(re.sub(r"[，、：；,;:\s《》“”\"'()（）]", "", seg))
+
+    parts = text.split("。")
+    # Keep trailing text after the final period untouched; only inspect interior periods.
+    out: list[str] = [parts[0]]
+    run_len = _spoken_len(parts[0])
+    smoothed = 0
+    for idx in range(len(parts) - 1):
+        left = parts[idx]
+        right = parts[idx + 1]
+        is_last_period = idx == len(parts) - 2 and not right.strip()
+        if is_last_period:
+            out.append("。")
+            out.append(right)
+            continue
+        left_clean = not re.search(r"[！？!?;；\n\ue000\ue001]", left)
+        right_clean = bool(right.strip()) and not re.search(r"^[！？!?;；\n\ue000\ue001]", right) and not re.search(r"[\ue000\ue001]", right)
+        l_len = _spoken_len(left)
+        r_len = _spoken_len(right)
+        if left_clean and right_clean and 1 <= l_len <= max_short_chars and 1 <= r_len <= max_short_chars and (run_len + r_len) <= max_run_chars:
+            out.append("，")
+            out.append(right)
+            run_len += r_len
+            smoothed += 1
+        else:
+            out.append("。")
+            out.append(right)
+            run_len = r_len
+    if smoothed:
+        changes.append(f"prosody:smooth_periods={smoothed}")
+    return "".join(out)
+
+
+def preprocess(text: str, *, smooth_periods: bool = True, neutral_style: bool = False) -> FrontendResult:
     changes: list[str] = []
-    protected, tokens = _protect_tokens(text, changes)
+    protected, tokens = _protect_tokens(text, changes, neutral_style=neutral_style)
     cleaned = _normalize_punct(_clean_symbols(protected, changes), changes)
+    if smooth_periods:
+        cleaned = _smooth_choppy_periods(cleaned, changes)
     tts_text = _restore_tokens(cleaned, tokens, changes)
     readable = strip_tokens(tts_text)
     return FrontendResult(tts_text=tts_text, readable_text=readable, changes=changes)
